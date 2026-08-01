@@ -53,10 +53,15 @@ class RulePolicyTests(unittest.TestCase):
         self.assertEqual(policy["expiresAt"], stamp(2026, 4, 15))
 
     def test_single_connectivity_check_accepts_numeric_string_port(self):
+        tcp = {"reachable": True, "latency": 8.5, "packetLoss": 0.0, "jitter": 0.4}
+        udp = {"reachable": True, "latency": 9.5, "packetLoss": 0.0, "jitter": 0.6}
         with mock.patch.object(panel, "parse_rules", return_value=[dict(self.rule)]), \
-             mock.patch.object(panel, "tcp_connect_target", return_value={"reachable": True, "latency": 8.5}):
+             mock.patch.object(panel, "tcp_connect_target", return_value=tcp), \
+             mock.patch.object(panel, "udp_probe_target", return_value=udp):
             result = panel.rule_connectivity_checks("21001")
-        self.assertEqual(result["21001"], {"reachable": True, "latency": 8.5})
+        self.assertEqual(result["21001"]["protocols"], {"tcp": tcp, "udp": udp})
+        self.assertTrue(result["21001"]["reachable"])
+        self.assertEqual(result["21001"]["latency"], 9.5)
 
     def test_single_connectivity_check_rejects_non_numeric_port(self):
         with self.assertRaisesRegex(ValueError, "转发端口无效"):

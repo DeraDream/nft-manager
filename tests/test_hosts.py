@@ -8,6 +8,10 @@ class HostValidationTests(unittest.TestCase):
         self.assertEqual(panel.normalize_host(" 192.168.1.10 "), "192.168.1.10")
         self.assertEqual(panel.normalize_host("http://192.168.1.10"), "192.168.1.10")
 
+    def test_accepts_and_normalizes_ipv6(self):
+        self.assertEqual(panel.normalize_host("2001:0db8::1"), "2001:db8::1")
+        self.assertEqual(panel.normalize_host("http://[2001:db8::2]/"), "2001:db8::2")
+
     def test_accepts_primary_and_multilevel_domains(self):
         self.assertEqual(panel.normalize_host("Example.COM"), "example.com")
         self.assertEqual(panel.normalize_host("https://node.hk.example.com/"), "node.hk.example.com")

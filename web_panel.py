@@ -3,23 +3,27 @@
 import base64
 import calendar
 import concurrent.futures
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows development/test environments do not provide flock.
+    fcntl = None
 import hashlib
 import hmac
 import http.cookies
+import ipaddress
 import json
 import os
 import re
 import secrets
 import shutil
 import socket
-import sqlite3
+import statistics
 import subprocess
 import sys
 import threading
 import time
 import unicodedata
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -36,7 +40,6 @@ AUTH_FILE = os.path.join(CONF_DIR, "web-auth.conf")
 STATS_FILE = os.path.join(CONF_DIR, "web-stats.json")
 STATS_LOCK_FILE = os.path.join(CONF_DIR, ".web-stats.lock")
 HISTORY_FILE = os.path.join(CONF_DIR, "web-history.json")
-BANDWIDTH_DB = os.path.join(CONF_DIR, "web-bandwidth.db")
 SETTINGS_FILE = os.path.join(CONF_DIR, "web-settings.json")
 POLICIES_FILE = os.path.join(CONF_DIR, "rule-policies.json")
 UPDATE_STATUS_FILE = os.path.join(CONF_DIR, "web-update-status.json")
@@ -50,40 +53,25 @@ PORT = int(os.environ.get("NFT_MANAGER_WEB_PORT", "5555"))
 MAX_BATCH_RULES = int(os.environ.get("NFT_MANAGER_MAX_BATCH", "1000"))
 MAX_CONFIG_BYTES = 5 * 1024 * 1024
 MAX_CONFIG_RULES = 10000
-SESSION_MAX_AGE = 86400
-WEB_PANEL_VERSION = "3.45"
+SESSION_MAX_AGE = 30 * 86400
+WEB_PANEL_VERSION = "3.47"
 MANAGER_SCRIPT = os.environ.get("NFT_MANAGER_SCRIPT", "/opt/nft-manager/nft.sh")
 FIREWALL_LOCK = threading.Lock()
 STATS_LOCK = threading.Lock()
-BANDWIDTH_LOCK = threading.Lock()
-RULE_RATE_LOCK = threading.Lock()
-CONFIG_LOCK = threading.Lock()
+CONFIG_LOCK = threading.RLock()
 POLICY_LOCK = threading.RLock()
-BANDWIDTH_STATE = {
-    "interface": "",
-    "timestamp": 0.0,
-    "rx": 0,
-    "tx": 0,
-    "forwardCounters": {},
-    "forwardCountersAvailable": False,
-    "downloadMbps": 0.0,
-    "uploadMbps": 0.0,
-    "bucketTimestamp": 0,
-    "bucketDownloadMax": 0.0,
-    "bucketUploadMax": 0.0,
-}
-RULE_RATE_STATE = {"timestamp": 0.0, "counters": {}, "activity": {}, "rates": {}, "available": False}
-BANDWIDTH_RETENTION = 24 * 60 * 60
-BANDWIDTH_SAMPLE_INTERVAL = 10
 RULE_COUNTER_SAMPLE_INTERVAL = 10
 RULE_ACTIVITY_WINDOW_SECONDS = 20
-RULE_RATE_MIN_INTERVAL = 0.8
-BANDWIDTH_LIVE_MIN_INTERVAL = 0.8
-BANDWIDTH_BUCKET_SECONDS = 60
-BANDWIDTH_SCHEMA_VERSION = "3"
 DEFAULT_PANEL_TITLE = "nft-manager"
 DEFAULT_DASHBOARD_POLL_SECONDS = 10
-POLICY_TIMEZONE = ZoneInfo("Asia/Shanghai") if ZoneInfo else timezone(timedelta(hours=8))
+DEFAULT_IPV6_FORWARDING = True
+DEFAULT_DDNS_RESOLVE_ENABLED = True
+DDNS_RESOLVE_INTERVAL = 5 * 60
+DDNS_WAKE_EVENT = threading.Event()
+try:
+    POLICY_TIMEZONE = ZoneInfo("Asia/Shanghai") if ZoneInfo else timezone(timedelta(hours=8))
+except Exception:
+    POLICY_TIMEZONE = timezone(timedelta(hours=8))
 POLICY_SCHEMA_VERSION = 1
 
 
@@ -158,28 +146,87 @@ def nexttrace_route(ip):
 
 
 def ping_target(ip):
-    if not valid_host(ip):
-        return {"reachable": False, "latency": None}
-    try:
-        result = run(["ping", "-n", "-c", "1", "-W", "2", ip], timeout=4)
-    except Exception:
-        return {"reachable": False, "latency": None}
-    if result.returncode != 0:
-        return {"reachable": False, "latency": None}
-    match = re.search(r"time[=<]\s*([0-9.]+)\s*ms", result.stdout)
-    return {"reachable": True, "latency": float(match.group(1)) if match else 0.0}
+    return ping_metrics(ip)
 
 
-def tcp_connect_target(ip, port):
+def metric_summary(samples, sent):
+    samples = [float(value) for value in samples]
+    loss = round((sent - len(samples)) * 100 / sent, 1) if sent else 100.0
+    return {
+        "reachable": bool(samples),
+        "latency": round(statistics.fmean(samples), 1) if samples else None,
+        "packetLoss": loss,
+        "jitter": round(statistics.pstdev(samples), 1) if len(samples) > 1 else (0.0 if samples else None),
+        "samples": len(samples),
+    }
+
+
+def tcp_connect_target(ip, port, attempts=4):
     if not valid_host(ip) or not valid_port(port):
-        return {"reachable": False, "latency": None}
-    started = time.perf_counter()
+        return metric_summary([], attempts)
+    samples = []
+    for _ in range(attempts):
+        started = time.perf_counter()
+        try:
+            with socket.create_connection((ip, port), timeout=1.5):
+                samples.append((time.perf_counter() - started) * 1000)
+        except OSError:
+            pass
+    return {**metric_summary(samples, attempts), "method": "tcp-connect"}
+
+
+def ping_metrics(ip, attempts=4):
+    if not valid_host(ip):
+        return metric_summary([], attempts)
+    result = run(["ping", "-n", "-c", str(attempts), "-W", "1", ip], timeout=attempts + 3)
+    loss_match = re.search(r"([0-9.]+)%\s*packet loss", result.stdout)
+    summary_match = re.search(r"=\s*[0-9.]+/([0-9.]+)/[0-9.]+/([0-9.]+)\s*ms", result.stdout)
+    received = max(0, attempts - round(attempts * float(loss_match.group(1)) / 100)) if loss_match else 0
+    return {
+        "reachable": received > 0,
+        "latency": round(float(summary_match.group(1)), 1) if summary_match else None,
+        "packetLoss": round(float(loss_match.group(1)), 1) if loss_match else 100.0,
+        "jitter": round(float(summary_match.group(2)), 1) if summary_match else None,
+        "samples": received,
+        "method": "icmp-path",
+    }
+
+
+def udp_probe_target(ip, port, attempts=4):
+    path = ping_metrics(ip, attempts)
+    refused = False
+    responded = []
+    family = socket.AF_INET6 if ":" in ip else socket.AF_UNSPEC
     try:
-        with socket.create_connection((ip, port), timeout=3):
-            latency = round((time.perf_counter() - started) * 1000, 1)
-            return {"reachable": True, "latency": latency}
+        addresses = socket.getaddrinfo(ip, port, family, socket.SOCK_DGRAM)
     except OSError:
-        return {"reachable": False, "latency": None}
+        addresses = []
+    for address in addresses[:1]:
+        for _ in range(attempts):
+            started = time.perf_counter()
+            try:
+                with socket.socket(address[0], socket.SOCK_DGRAM) as sock:
+                    sock.settimeout(0.35)
+                    sock.connect(address[4])
+                    sock.send(b"\x00")
+                    try:
+                        sock.recv(1)
+                        responded.append((time.perf_counter() - started) * 1000)
+                    except socket.timeout:
+                        pass
+            except ConnectionRefusedError:
+                refused = True
+            except OSError as exc:
+                if getattr(exc, "errno", None) == 111:
+                    refused = True
+    response_metrics = metric_summary(responded, attempts)
+    return {
+        **path,
+        "reachable": not refused and (path["reachable"] or bool(responded)),
+        "portStatus": "closed" if refused else ("responded" if responded else "open-or-filtered"),
+        "responseLatency": response_metrics["latency"],
+        "method": "udp-port+icmp-path",
+    }
 
 
 def parallel_probes(items, probe):
@@ -221,14 +268,23 @@ def rule_connectivity_checks(lport=None):
             raise ValueError("转发规则不存在")
     for rule in rules:
         if rule.get("enabled", True):
-            checks[str(rule["lport"])] = (rule["ip"], rule["dport"])
+            checks[str(rule["lport"])] = rule
         else:
             checks[str(rule["lport"])] = None
 
     def probe(value):
         if value is None:
-            return {"reachable": False, "latency": None, "skipped": True}
-        return tcp_connect_target(*value)
+            return {"reachable": False, "skipped": True, "protocols": {}}
+        results = {}
+        for protocol in protocol_members(value.get("protocol", "tcp+udp")):
+            results[protocol] = (
+                tcp_connect_target(value["ip"], value["dport"])
+                if protocol == "tcp"
+                else udp_probe_target(value["ip"], value["dport"])
+            )
+        reachable = all(item.get("reachable") for item in results.values())
+        latencies = [item["latency"] for item in results.values() if item.get("latency") is not None]
+        return {"reachable": reachable, "latency": max(latencies) if latencies else None, "protocols": results}
 
     return parallel_probes(checks, probe)
 
@@ -242,7 +298,33 @@ def local_ip():
     for value in result.stdout.split():
         if valid_ip(value):
             return value
-    return "127.0.0.1"
+    return ""
+
+
+def local_ipv6():
+    result = run(["ip", "-6", "route", "get", "2606:4700:4700::1111"], timeout=2)
+    match = re.search(r"\bsrc\s+([0-9a-fA-F:]+)\b", result.stdout)
+    if match:
+        try:
+            address = ipaddress.ip_address(match.group(1))
+            if address.version == 6 and not address.is_loopback and not address.is_link_local:
+                return address.compressed
+        except ValueError:
+            pass
+    result = run(["ip", "-6", "-o", "addr", "show", "scope", "global"], timeout=2)
+    for value in re.findall(r"\binet6\s+([0-9a-fA-F:]+)/", result.stdout):
+        try:
+            return ipaddress.ip_address(value).compressed
+        except ValueError:
+            continue
+    return ""
+
+
+def apply_ipv6_forwarding_setting(enabled):
+    value = "1" if enabled else "0"
+    result = run(["sysctl", "-w", f"net.ipv6.conf.all.forwarding={value}"], timeout=5)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "无法修改 IPv6 内核转发状态")
 
 
 def normalize_firewall_protocol(protocol):
@@ -492,6 +574,7 @@ def read_online_update_status():
         "message": "尚未开始升级。",
         "currentVersion": WEB_PANEL_VERSION,
         "targetVersion": "",
+        "percent": 0,
         "updatedAt": 0,
     }
     if os.path.exists(UPDATE_STATUS_FILE):
@@ -522,6 +605,7 @@ def start_online_update():
         "message": f"已确认升级到 v{target}，正在启动后台任务...",
         "currentVersion": update["currentVersion"],
         "targetVersion": target,
+        "percent": 2,
         "updatedAt": int(time.time()),
     }
     write_online_update_status(queued)
@@ -610,9 +694,9 @@ def ensure_firewall_configuration(sync_existing=False):
             for rule in parse_rules():
                 if not rule.get("enabled", True):
                     continue
-                key = (rule["lport"], "tcp+udp")
+                key = (rule["lport"], normalize_rule_protocol(rule.get("protocol")))
                 if key not in known:
-                    current.append({"port": rule["lport"], "protocol": "tcp+udp", "label": "转发端口"})
+                    current.append({"port": rule["lport"], "protocol": key[1], "label": "转发端口"})
                     known.add(key)
         return apply_firewall_ports(current)
 
@@ -627,7 +711,8 @@ def add_firewall_port(port, protocol="tcp+udp", label="手动开放"):
         return apply_firewall_ports(current)
 
 
-def add_forward_firewall_ports(ports):
+def add_forward_firewall_ports(ports, protocol="tcp+udp"):
+    protocol = normalize_firewall_protocol(protocol)
     with FIREWALL_LOCK:
         current = read_firewall_ports()
         existing = {(item["port"], item["protocol"]) for item in current}
@@ -635,9 +720,9 @@ def add_forward_firewall_ports(ports):
             port = int(port)
             if not valid_port(port):
                 raise ValueError("端口无效")
-            if (port, "tcp+udp") not in existing:
-                current.append({"port": port, "protocol": "tcp+udp", "label": "转发端口"})
-                existing.add((port, "tcp+udp"))
+            if (port, protocol) not in existing:
+                current.append({"port": port, "protocol": protocol, "label": "转发端口"})
+                existing.add((port, protocol))
         return apply_firewall_ports(current)
 
 
@@ -646,9 +731,10 @@ def sync_imported_firewall_ports(rules):
         current = read_firewall_ports()
         for rule in rules:
             port = int(rule["lport"])
+            protocol = normalize_rule_protocol(rule.get("protocol"))
             if rule.get("enabled", True):
-                if not any(item["port"] == port and item["protocol"] == "tcp+udp" for item in current):
-                    current.append({"port": port, "protocol": "tcp+udp", "label": "转发端口"})
+                if not any(item["port"] == port and item["protocol"] == protocol for item in current):
+                    current.append({"port": port, "protocol": protocol, "label": "转发端口"})
             else:
                 current = [
                     item for item in current if not (item["port"] == port and item["label"] == "转发端口")
@@ -689,7 +775,10 @@ def remove_forward_firewall_ports(ports):
 
 
 def sync_policy_firewall(open_ports, close_ports):
-    open_ports = {int(port) for port in open_ports}
+    open_ports = {
+        (int(item[0]), normalize_rule_protocol(item[1])) if isinstance(item, (tuple, list)) else (int(item), "tcp+udp")
+        for item in open_ports
+    }
     close_ports = {int(port) for port in close_ports if int(port) not in (22, PORT)}
     if not open_ports and not close_ports:
         return
@@ -700,10 +789,10 @@ def sync_policy_firewall(open_ports, close_ports):
             if not (item["port"] in close_ports and item["label"] == "转发端口")
         ]
         existing = {(item["port"], item["protocol"]) for item in current}
-        for port in sorted(open_ports):
-            if (port, "tcp+udp") not in existing:
-                current.append({"port": port, "protocol": "tcp+udp", "label": "转发端口"})
-                existing.add((port, "tcp+udp"))
+        for port, protocol in sorted(open_ports):
+            if (port, protocol) not in existing:
+                current.append({"port": port, "protocol": protocol, "label": "转发端口"})
+                existing.add((port, protocol))
         if current != original:
             apply_firewall_ports(current)
 
@@ -745,7 +834,7 @@ def valid_ip(ip):
 
 
 def normalize_host(value):
-    """Return a canonical IPv4 address/domain, or an empty string when invalid."""
+    """Return a canonical IP address/domain, or an empty string when invalid."""
     if not isinstance(value, str):
         return ""
     host = value.strip()
@@ -755,6 +844,12 @@ def normalize_host(value):
         if host.endswith("/") and host.count("/") == 1:
             host = host[:-1]
     host = host.rstrip(".").lower()
+    bracketed = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        address = ipaddress.ip_address(bracketed)
+        return address.compressed
+    except ValueError:
+        pass
     if valid_ip(host):
         return host
     if not host or len(host) > 253 or "." not in host:
@@ -778,6 +873,53 @@ def valid_host(value):
 
 def valid_port(p):
     return isinstance(p, int) and 1 <= p <= 65535
+
+
+def resolve_host_addresses(host):
+    host = normalize_host(host)
+    if not host:
+        return "", ""
+    try:
+        address = ipaddress.ip_address(host)
+        return (address.compressed, "") if address.version == 4 else ("", address.compressed)
+    except ValueError:
+        pass
+    ipv4_addresses = set()
+    ipv6_addresses = set()
+    try:
+        for family, _, _, _, sockaddr in socket.getaddrinfo(host, None, socket.AF_UNSPEC, socket.SOCK_STREAM):
+            if family == socket.AF_INET:
+                ipv4_addresses.add(sockaddr[0])
+            elif family == socket.AF_INET6:
+                ipv6_addresses.add(ipaddress.ip_address(sockaddr[0]).compressed)
+    except OSError:
+        pass
+    ipv4 = min(ipv4_addresses, key=lambda value: int(ipaddress.ip_address(value))) if ipv4_addresses else ""
+    ipv6 = min(ipv6_addresses, key=lambda value: int(ipaddress.ip_address(value))) if ipv6_addresses else ""
+    return ipv4, ipv6
+
+
+def is_domain_host(host):
+    host = normalize_host(host)
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        return True
+
+
+def normalize_rule_protocol(protocol):
+    protocol = str(protocol or "tcp+udp").strip().lower()
+    if protocol not in ("tcp", "udp", "tcp+udp"):
+        raise ValueError("转发协议仅支持 tcp、udp 或 tcp+udp")
+    return protocol
+
+
+def protocol_members(protocol):
+    protocol = normalize_rule_protocol(protocol)
+    return ("tcp", "udp") if protocol == "tcp+udp" else (protocol,)
 
 
 def clean_label(s):
@@ -1061,31 +1203,45 @@ def policy_payload(payload, rule, old_policy=None, counter=None, now=None):
 def stats_file_lock():
     ensure_dirs()
     with open(STATS_LOCK_FILE, "a+", encoding="utf-8") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        if fcntl:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
             yield
         finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            if fcntl:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def read_settings():
-    settings = {"panelTitle": DEFAULT_PANEL_TITLE, "dashboardPollSeconds": DEFAULT_DASHBOARD_POLL_SECONDS}
+    settings = {
+        "panelTitle": DEFAULT_PANEL_TITLE,
+        "dashboardPollSeconds": DEFAULT_DASHBOARD_POLL_SECONDS,
+        "ipv6Forwarding": DEFAULT_IPV6_FORWARDING,
+        "ddnsResolveEnabled": DEFAULT_DDNS_RESOLVE_ENABLED,
+    }
     if os.path.exists(SETTINGS_FILE):
         try:
-            saved = json.load(open(SETTINGS_FILE, encoding="utf-8"))
+            with open(SETTINGS_FILE, encoding="utf-8") as source:
+                saved = json.load(source)
             title = clean_label(saved.get("panelTitle", ""))[:64]
             if title:
                 settings["panelTitle"] = title
             interval = int(saved.get("dashboardPollSeconds", DEFAULT_DASHBOARD_POLL_SECONDS))
             if 2 <= interval <= 300:
                 settings["dashboardPollSeconds"] = interval
+            if isinstance(saved.get("ipv6Forwarding"), bool):
+                settings["ipv6Forwarding"] = saved["ipv6Forwarding"]
+            if isinstance(saved.get("ddnsResolveEnabled"), bool):
+                settings["ddnsResolveEnabled"] = saved["ddnsResolveEnabled"]
         except Exception:
             pass
     return settings
 
 
 def save_settings(payload):
-    settings = read_settings()
+    old_settings = read_settings()
+    settings = dict(old_settings)
+    ipv6_changed = False
     if "panelTitle" in payload:
         title = clean_label(payload.get("panelTitle", ""))[:64]
         if not title:
@@ -1102,7 +1258,33 @@ def save_settings(payload):
         if not 2 <= interval <= 300:
             raise ValueError("首页轮询间隔必须在 2-300 秒之间")
         settings["dashboardPollSeconds"] = interval
+    if "ipv6Forwarding" in payload:
+        if not isinstance(payload.get("ipv6Forwarding"), bool):
+            raise ValueError("IPv6 转发开关状态无效")
+        ipv6_changed = settings["ipv6Forwarding"] != payload["ipv6Forwarding"]
+        settings["ipv6Forwarding"] = payload["ipv6Forwarding"]
+    if "ddnsResolveEnabled" in payload:
+        if not isinstance(payload.get("ddnsResolveEnabled"), bool):
+            raise ValueError("DDNS 定时解析开关状态无效")
+        settings["ddnsResolveEnabled"] = payload["ddnsResolveEnabled"]
     atomic_write(SETTINGS_FILE, json.dumps(settings, ensure_ascii=False) + "\n")
+    if "ddnsResolveEnabled" in payload:
+        DDNS_WAKE_EVENT.set()
+    if ipv6_changed:
+        try:
+            apply_ipv6_forwarding_setting(settings["ipv6Forwarding"])
+            rules = parse_rules()
+            write_rules(rules)
+            reload_rules()
+        except Exception:
+            atomic_write(SETTINGS_FILE, json.dumps(old_settings, ensure_ascii=False) + "\n")
+            try:
+                apply_ipv6_forwarding_setting(old_settings["ipv6Forwarding"])
+                write_rules(parse_rules())
+                reload_rules()
+            except Exception:
+                pass
+            raise
 
 
 def password_hash(password, salt=None):
@@ -1115,7 +1297,7 @@ def ensure_auth():
     ensure_dirs()
     if os.path.exists(AUTH_FILE):
         return
-    salt, digest = password_hash("admin")
+    salt, digest = password_hash("344817")
     with open(AUTH_FILE, "w", encoding="utf-8") as f:
         f.write(f"admin|{salt}|{digest}\n")
     os.chmod(AUTH_FILE, 0o600)
@@ -1278,6 +1460,7 @@ def normalized_config_payload(content):
             "alias": clean_label(item.get("alias")),
             "desc": clean_label(item.get("desc")),
             "statsMode": stats_mode,
+            "protocol": normalize_rule_protocol(item.get("protocol", "tcp+udp")),
             "enabled": enabled,
         }
         if payload.get("schemaVersion") == 2 and isinstance(item.get("policy"), dict):
@@ -1427,12 +1610,13 @@ def parse_rules():
     rules = []
     if not os.path.exists(CONF_FILE):
         return rules
-    text = open(CONF_FILE, encoding="utf-8", errors="ignore").read().splitlines()
+    with open(CONF_FILE, encoding="utf-8", errors="ignore") as source:
+        text = source.read().splitlines()
     seen_lports = set()
     for line in text:
         if "META_RULE|" in line:
             meta = line.split("META_RULE|", 1)[1]
-            parts = (meta.split("|") + [""] * 8)[:8]
+            parts = (meta.split("|") + [""] * 9)[:9]
             try:
                 lport, ip, dport = int(parts[0]), parts[1], int(parts[2])
             except ValueError:
@@ -1447,6 +1631,7 @@ def parse_rules():
                     "desc": clean_label(parts[5] if len(parts) > 5 else ""),
                     "statsMode": parts[6] if parts[6] in ("upload", "download", "total") else "total",
                     "enabled": parts[7] != "0",
+                    "protocol": parts[8] if parts[8] in ("tcp", "udp", "tcp+udp") else "tcp+udp",
                 })
                 seen_lports.add(lport)
     for line in text:
@@ -1459,7 +1644,7 @@ def parse_rules():
         ip, dport = normalize_host(m.group(2)), int(m.group(3))
         if not (valid_port(lport) and ip and valid_port(dport)):
             continue
-        rules.append({"lport": lport, "ip": ip, "dport": dport, "alias": "", "desc": "", "statsMode": "total", "enabled": True})
+        rules.append({"lport": lport, "ip": ip, "dport": dport, "alias": "", "desc": "", "statsMode": "total", "enabled": True, "protocol": "tcp+udp"})
         seen_lports.add(lport)
     return rules
 
@@ -1470,11 +1655,26 @@ def write_rules_file(path, rules):
         raise RuntimeError("无法获取有效的本机 IPv4 地址")
     for rule in rules:
         rule["ip"] = normalize_host(str(rule.get("ip", "")))
+        rule["protocol"] = normalize_rule_protocol(rule.get("protocol", "tcp+udp"))
         if not (valid_port(rule.get("lport")) and rule["ip"] and valid_port(rule.get("dport"))):
             raise ValueError("转发规则包含无效的端口或目标主机，已拒绝写入")
+        rule["_ipv4"], rule["_ipv6"] = resolve_host_addresses(rule["ip"])
+        if not rule["_ipv4"] and not rule["_ipv6"]:
+            raise ValueError(f"目标主机无法解析: {rule['ip']}")
+    ipv6_enabled = read_settings().get("ipv6Forwarding", DEFAULT_IPV6_FORWARDING)
+    lip6 = local_ipv6() if ipv6_enabled else ""
+    domain_resolutions = {
+        rule["ip"]: (rule["_ipv4"], rule["_ipv6"] if ipv6_enabled and lip6 else "")
+        for rule in rules
+        if is_domain_host(rule["ip"])
+    }
     with open(path, "w", encoding="utf-8") as f:
         f.write("#!/usr/sbin/nft -f\n\n")
         f.write("# WEB_META|4\n\n")
+        for host, (ipv4, ipv6) in sorted(domain_resolutions.items()):
+            f.write(f"# META_RESOLVED|{host}|{ipv4}|{ipv6}\n")
+        if domain_resolutions:
+            f.write("\n")
         f.write(f"define LOCAL_IP = {lip}\n\n")
         f.write(f"table ip {TABLE_NAME} {{\n")
         f.write("    chain prerouting {\n        type nat hook prerouting priority -100; policy accept;\n")
@@ -1483,38 +1683,67 @@ def write_rules_file(path, rules):
             desc = clean_label(r.get("desc", ""))
             stats_mode = r.get("statsMode", "total")
             enabled = "1" if r.get("enabled", True) else "0"
-            f.write(f"\n        # META_RULE|{r['lport']}|{r['ip']}|{r['dport']}|{alias}||{desc}|{stats_mode}|{enabled}\n")
+            f.write(f"\n        # META_RULE|{r['lport']}|{r['ip']}|{r['dport']}|{alias}||{desc}|{stats_mode}|{enabled}|{r['protocol']}\n")
             if not r.get("enabled", True):
                 continue
-            f.write(f"        tcp dport {r['lport']} counter dnat to {r['ip']}:{r['dport']}\n")
-            f.write(f"        udp dport {r['lport']} counter dnat to {r['ip']}:{r['dport']}\n")
+            if not r["_ipv4"]:
+                continue
+            for protocol in protocol_members(r["protocol"]):
+                f.write(f"        {protocol} dport {r['lport']} counter dnat to {r['_ipv4']}:{r['dport']}\n")
         f.write("    }\n\n")
         f.write("    chain postrouting {\n        type nat hook postrouting priority 100; policy accept;\n")
         for r in rules:
             if not r.get("enabled", True):
                 continue
-            f.write(f"\n        ip daddr {r['ip']} tcp dport {r['dport']} ct status dnat snat to $LOCAL_IP\n")
-            f.write(f"        ip daddr {r['ip']} udp dport {r['dport']} ct status dnat snat to $LOCAL_IP\n")
+            if not r["_ipv4"]:
+                continue
+            for protocol in protocol_members(r["protocol"]):
+                f.write(f"\n        ip daddr {r['_ipv4']} {protocol} dport {r['dport']} ct status dnat snat to $LOCAL_IP\n")
         f.write("    }\n\n")
         f.write("    chain forward {\n        type filter hook forward priority filter; policy accept;\n")
         for r in rules:
             if not r.get("enabled", True):
                 continue
+            if not r["_ipv4"]:
+                continue
             upload_marker = f"META_COUNTER_UPLOAD|{r['lport']}|{r['ip']}|{r['dport']}"
             download_marker = f"META_COUNTER_DOWNLOAD|{r['lport']}|{r['ip']}|{r['dport']}"
-            f.write(f"        ct original protocol tcp ct original proto-dst {r['lport']} ip daddr {r['ip']} tcp dport {r['dport']} ct status dnat counter comment \"{upload_marker}\"\n")
-            f.write(f"        ct original protocol udp ct original proto-dst {r['lport']} ip daddr {r['ip']} udp dport {r['dport']} ct status dnat counter comment \"{upload_marker}\"\n")
-            f.write(f"        ct original protocol tcp ct original proto-dst {r['lport']} ip saddr {r['ip']} tcp sport {r['dport']} ct status dnat counter comment \"{download_marker}\"\n")
-            f.write(f"        ct original protocol udp ct original proto-dst {r['lport']} ip saddr {r['ip']} udp sport {r['dport']} ct status dnat counter comment \"{download_marker}\"\n")
+            for protocol in protocol_members(r["protocol"]):
+                f.write(f"        ct original protocol {protocol} ct original proto-dst {r['lport']} ip daddr {r['_ipv4']} {protocol} dport {r['dport']} ct status dnat counter comment \"{upload_marker}\"\n")
+                f.write(f"        ct original protocol {protocol} ct original proto-dst {r['lport']} ip saddr {r['_ipv4']} {protocol} sport {r['dport']} ct status dnat counter comment \"{download_marker}\"\n")
         f.write("    }\n}\n")
+        if lip6 and any(r.get("_ipv6") for r in rules):
+            f.write(f"\ndefine LOCAL_IP6 = {lip6}\n\ntable ip6 {TABLE_NAME} {{\n")
+            f.write("    chain prerouting {\n        type nat hook prerouting priority -100; policy accept;\n")
+            for r in rules:
+                if not r.get("enabled", True) or not r.get("_ipv6"):
+                    continue
+                for protocol in protocol_members(r["protocol"]):
+                    f.write(f"        {protocol} dport {r['lport']} counter dnat to [{r['_ipv6']}]:{r['dport']}\n")
+            f.write("    }\n\n    chain postrouting {\n        type nat hook postrouting priority 100; policy accept;\n")
+            for r in rules:
+                if not r.get("enabled", True) or not r.get("_ipv6"):
+                    continue
+                for protocol in protocol_members(r["protocol"]):
+                    f.write(f"        ip6 daddr {r['_ipv6']} {protocol} dport {r['dport']} ct status dnat snat to $LOCAL_IP6\n")
+            f.write("    }\n\n    chain forward {\n        type filter hook forward priority filter; policy accept;\n")
+            for r in rules:
+                if not r.get("enabled", True) or not r.get("_ipv6"):
+                    continue
+                upload_marker = f"META_COUNTER_UPLOAD|{r['lport']}|{r['ip']}|{r['dport']}"
+                download_marker = f"META_COUNTER_DOWNLOAD|{r['lport']}|{r['ip']}|{r['dport']}"
+                for protocol in protocol_members(r["protocol"]):
+                    f.write(f"        ct original protocol {protocol} ct original proto-dst {r['lport']} ip6 daddr {r['_ipv6']} {protocol} dport {r['dport']} ct status dnat counter comment \"{upload_marker}\"\n")
+                    f.write(f"        ct original protocol {protocol} ct original proto-dst {r['lport']} ip6 saddr {r['_ipv6']} {protocol} sport {r['dport']} ct status dnat counter comment \"{download_marker}\"\n")
+            f.write("    }\n}\n")
 
 
 def validate_rules_file(path):
     text = open(path, encoding="utf-8", errors="strict").read()
     validation_table = f"{TABLE_NAME}_check_{secrets.token_hex(4)}"
-    pattern = rf"(?m)^(\s*table\s+ip\s+){re.escape(TABLE_NAME)}(\s*\{{)"
-    validation_text, replacements = re.subn(pattern, rf"\g<1>{validation_table}\g<2>", text, count=1)
-    if replacements != 1:
+    pattern = rf"(?m)^(\s*table\s+(?:ip|ip6)\s+){re.escape(TABLE_NAME)}(\s*\{{)"
+    validation_text, replacements = re.subn(pattern, rf"\g<1>{validation_table}\g<2>", text)
+    if replacements < 1:
         raise RuntimeError("nft 配置缺少有效的 table 定义")
     validation_file = f"{path}.check.{secrets.token_hex(8)}"
     try:
@@ -1540,16 +1769,98 @@ def write_rules(rules):
             os.unlink(temp_file)
 
 
-def reload_rules():
+def reload_rules(clear_ports=None):
     try:
         nft_counters()
     except Exception:
         pass
-    run_nft(["flush", "table", "ip", TABLE_NAME])
+    old_ports = set()
+    for family in ("ip", "ip6"):
+        current = run_nft(["list", "table", family, TABLE_NAME], timeout=3)
+        if current.returncode == 0:
+            old_ports.update(int(port) for port in re.findall(r"original proto-dst (\d+)", current.stdout))
+    if clear_ports is not None:
+        old_ports.intersection_update({int(port) for port in clear_ports if valid_port(int(port))})
     run_nft(["delete", "table", "ip", TABLE_NAME])
+    run_nft(["delete", "table", "ip6", TABLE_NAME])
+    run_nft(["delete", "table", "inet", TABLE_NAME])
+    conntrack = shutil.which("conntrack")
+    if conntrack:
+        for port in sorted(old_ports):
+            for protocol in ("tcp", "udp"):
+                run([conntrack, "-D", "-p", protocol, "--orig-port-dst", str(port)], timeout=5)
     res = run_nft(["-f", CONF_FILE], timeout=15)
     if res.returncode != 0:
         raise RuntimeError(res.stderr.strip() or "nft 规则加载失败")
+
+
+def configured_domain_resolutions():
+    resolutions = {}
+    if not os.path.exists(CONF_FILE):
+        return resolutions
+    try:
+        with open(CONF_FILE, encoding="utf-8", errors="ignore") as source:
+            for line in source:
+                if "META_RESOLVED|" not in line:
+                    continue
+                parts = (line.split("META_RESOLVED|", 1)[1].strip().split("|") + ["", ""])[:3]
+                host = normalize_host(parts[0])
+                if not is_domain_host(host):
+                    continue
+                ipv4 = parts[1] if valid_ip(parts[1]) else ""
+                try:
+                    ipv6 = ipaddress.ip_address(parts[2]).compressed if parts[2] else ""
+                    if ipv6 and ipaddress.ip_address(ipv6).version != 6:
+                        ipv6 = ""
+                except ValueError:
+                    ipv6 = ""
+                resolutions[host] = (ipv4, ipv6)
+    except OSError:
+        return {}
+    return resolutions
+
+
+def refresh_domain_rules():
+    settings = read_settings()
+    if not settings.get("ddnsResolveEnabled", DEFAULT_DDNS_RESOLVE_ENABLED):
+        return False
+    rules = parse_rules()
+    domains = sorted({rule["ip"] for rule in rules if is_domain_host(rule.get("ip", ""))})
+    if not domains:
+        return False
+    current = configured_domain_resolutions()
+    ipv6_enabled = settings.get("ipv6Forwarding", DEFAULT_IPV6_FORWARDING) and bool(local_ipv6())
+    desired = {}
+    for host in domains:
+        ipv4, ipv6 = resolve_host_addresses(host)
+        ipv6 = ipv6 if ipv6_enabled else ""
+        if not ipv4 and not ipv6:
+            if host in current:
+                desired[host] = current[host]
+            continue
+        desired[host] = (ipv4, ipv6)
+    if not desired or all(current.get(host) == desired.get(host) for host in domains):
+        return False
+    changed_hosts = {host for host in domains if current.get(host) != desired.get(host)}
+    with CONFIG_LOCK:
+        latest_rules = parse_rules()
+        latest_domains = {rule["ip"] for rule in latest_rules if is_domain_host(rule.get("ip", ""))}
+        if latest_domains != set(domains):
+            return False
+        changed_ports = {rule["lport"] for rule in latest_rules if rule.get("ip") in changed_hosts}
+        with open(CONF_FILE, encoding="utf-8", errors="strict") as source:
+            original_config = source.read()
+        try:
+            write_rules(latest_rules)
+            reload_rules(clear_ports=changed_ports)
+        except Exception:
+            atomic_write(CONF_FILE, original_config)
+            try:
+                reload_rules(clear_ports=changed_ports)
+            except Exception:
+                pass
+            raise
+    return True
 
 
 def rules_file_needs_repair(text):
@@ -1650,271 +1961,6 @@ def hourly_history(delta):
     return [{"hour": stamp, "bytes": int(hours.get(str(stamp), 0))} for stamp in range(now_hour - 23 * 3600, now_hour + 1, 3600)]
 
 
-def default_network_interface():
-    result = run(["ip", "-o", "route", "show", "default"], timeout=2)
-    for line in result.stdout.splitlines():
-        match = re.search(r"(?:^|\s)dev\s+(\S+)", line)
-        if match:
-            return match.group(1)
-    try:
-        with open("/proc/net/route", encoding="utf-8") as route_file:
-            for line in route_file.readlines()[1:]:
-                fields = line.split()
-                if len(fields) >= 4 and fields[1] == "00000000" and int(fields[3], 16) & 2:
-                    return fields[0]
-    except (OSError, ValueError):
-        pass
-    try:
-        for interface in sorted(os.listdir("/sys/class/net")):
-            if interface == "lo":
-                continue
-            state_file = f"/sys/class/net/{interface}/operstate"
-            if os.path.isfile(state_file):
-                with open(state_file, encoding="utf-8") as state_handle:
-                    if state_handle.read().strip() == "up":
-                        return interface
-    except OSError:
-        pass
-    return ""
-
-
-def interface_byte_counters(interface):
-    if not re.fullmatch(r"[A-Za-z0-9_.:@-]+", interface or ""):
-        raise ValueError("默认出口网卡名称无效")
-    base = f"/sys/class/net/{interface}/statistics"
-    with open(f"{base}/rx_bytes", encoding="utf-8") as rx_file:
-        rx_bytes = int(rx_file.read().strip())
-    with open(f"{base}/tx_bytes", encoding="utf-8") as tx_file:
-        tx_bytes = int(tx_file.read().strip())
-    return rx_bytes, tx_bytes
-
-
-def bandwidth_connection():
-    os.makedirs(CONF_DIR, exist_ok=True)
-    connection = sqlite3.connect(BANDWIDTH_DB, timeout=5)
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute("PRAGMA synchronous=NORMAL")
-    connection.execute(
-        "CREATE TABLE IF NOT EXISTS samples ("
-        "timestamp INTEGER PRIMARY KEY, download_mbps REAL NOT NULL, upload_mbps REAL NOT NULL)"
-    )
-    connection.execute("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-    row = connection.execute("SELECT value FROM metadata WHERE key = 'schema_version'").fetchone()
-    if not row or row[0] != BANDWIDTH_SCHEMA_VERSION:
-        # Earlier schemas stored raw samples. They cannot be converted safely to
-        # corrected, per-minute peak buckets, so reset only the bandwidth history.
-        connection.execute("DELETE FROM samples")
-        connection.execute(
-            "INSERT OR REPLACE INTO metadata(key, value) VALUES('schema_version', ?)",
-            (BANDWIDTH_SCHEMA_VERSION,),
-        )
-    return connection
-
-
-def bandwidth_history(connection, now):
-    cutoff = ((int(now) - BANDWIDTH_RETENTION) // BANDWIDTH_BUCKET_SECONDS) * BANDWIDTH_BUCKET_SECONDS
-    connection.execute("DELETE FROM samples WHERE timestamp < ?", (cutoff,))
-    rows = connection.execute(
-        "SELECT timestamp, download_mbps, upload_mbps "
-        "FROM samples WHERE timestamp >= ? ORDER BY timestamp",
-        (cutoff,),
-    ).fetchall()
-    return [
-        {
-            "timestamp": int(stamp) + BANDWIDTH_BUCKET_SECONDS,
-            "bucketTimestamp": int(stamp),
-            "downloadMbps": round(float(download), 3),
-            "uploadMbps": round(float(upload), 3),
-        }
-        for stamp, download, upload in rows
-    ]
-
-
-def forwarding_byte_deltas(previous, current):
-    deltas = {"upload": 0, "download": 0}
-    previous = previous if isinstance(previous, dict) else {}
-    current = current if isinstance(current, dict) else {}
-    for key, value in current.items():
-        old_value = previous.get(key, {})
-        for direction in ("upload", "download"):
-            now_bytes = nonnegative_int((value.get(direction, {}) if isinstance(value, dict) else {}).get("bytes", 0))
-            old_bytes = nonnegative_int((old_value.get(direction, {}) if isinstance(old_value, dict) else {}).get("bytes", 0))
-            # nftables counters return to zero when rules are reloaded. Treat the
-            # new value as the post-reset delta instead of producing a negative rate.
-            deltas[direction] += now_bytes - old_bytes if now_bytes >= old_bytes else now_bytes
-    return deltas
-
-
-def classify_bandwidth_bytes(rx_delta, tx_delta, forward_upload_delta, forward_download_delta):
-    rx_delta = nonnegative_int(rx_delta)
-    tx_delta = nonnegative_int(tx_delta)
-    forward_upload_delta = nonnegative_int(forward_upload_delta)
-    forward_download_delta = nonnegative_int(forward_download_delta)
-    forwarded_total = forward_upload_delta + forward_download_delta
-
-    # A forwarded packet is counted once on RX and once on TX by a single-NIC
-    # gateway. Remove that duplicated aggregate, then add each nftables direction
-    # back to the matching client-facing download/upload side. Any remaining bytes
-    # are traffic generated or consumed by the server itself.
-    local_download_delta = max(0, rx_delta - forwarded_total)
-    local_upload_delta = max(0, tx_delta - forwarded_total)
-    return (
-        local_download_delta + forward_download_delta,
-        local_upload_delta + forward_upload_delta,
-    )
-
-
-def persist_bandwidth_bucket(bucket_timestamp, download_mbps, upload_mbps):
-    if not bucket_timestamp:
-        return
-    try:
-        with closing(bandwidth_connection()) as connection:
-            with connection:
-                connection.execute(
-                    "INSERT INTO samples(timestamp, download_mbps, upload_mbps) VALUES(?, ?, ?) "
-                    "ON CONFLICT(timestamp) DO UPDATE SET "
-                    "download_mbps = MAX(download_mbps, excluded.download_mbps), "
-                    "upload_mbps = MAX(upload_mbps, excluded.upload_mbps)",
-                    (int(bucket_timestamp), float(download_mbps), float(upload_mbps)),
-                )
-    except sqlite3.Error:
-        pass
-
-
-def bandwidth_point_locked(now):
-    bucket_timestamp = int(BANDWIDTH_STATE.get("bucketTimestamp", 0) or 0)
-    if not bucket_timestamp:
-        return None
-    sampled_at = float(BANDWIDTH_STATE.get("timestamp", 0) or now)
-    return {
-        "timestamp": int(sampled_at),
-        "bucketTimestamp": bucket_timestamp,
-        "downloadMbps": round(float(BANDWIDTH_STATE.get("downloadMbps", 0.0)), 3),
-        "uploadMbps": round(float(BANDWIDTH_STATE.get("uploadMbps", 0.0)), 3),
-        "provisional": True,
-    }
-
-
-def bandwidth_response_locked(now, include_history=False):
-    point = bandwidth_point_locked(now)
-    history = []
-    if include_history:
-        try:
-            with closing(bandwidth_connection()) as connection:
-                with connection:
-                    history = bandwidth_history(connection, now)
-        except sqlite3.Error:
-            history = []
-        if point:
-            history = [item for item in history if item.get("bucketTimestamp") != point["bucketTimestamp"]]
-            history.append(point)
-    return {
-        "available": bool(BANDWIDTH_STATE.get("interface")),
-        "interface": str(BANDWIDTH_STATE.get("interface", "")),
-        "downloadMbps": round(float(BANDWIDTH_STATE.get("downloadMbps", 0.0)), 3),
-        "uploadMbps": round(float(BANDWIDTH_STATE.get("uploadMbps", 0.0)), 3),
-        "sampledAt": int(BANDWIDTH_STATE.get("timestamp", 0) or now),
-        "point": point,
-        "history": history,
-    }
-
-
-def bandwidth_status(include_history=True):
-    with BANDWIDTH_LOCK:
-        return bandwidth_response_locked(time.time(), include_history=include_history)
-
-
-def bandwidth_snapshot(persist=False, include_history=False):
-    with BANDWIDTH_LOCK:
-        now = time.time()
-        previous = dict(BANDWIDTH_STATE)
-        elapsed = now - float(previous.get("timestamp", 0) or 0)
-
-        # Several visible dashboards may poll together. Reuse the latest sample so
-        # they never multiply system counter reads beyond roughly once per second.
-        if previous.get("timestamp") and elapsed < BANDWIDTH_LIVE_MIN_INTERVAL:
-            if persist:
-                persist_bandwidth_bucket(
-                    previous.get("bucketTimestamp", 0),
-                    previous.get("bucketDownloadMax", 0.0),
-                    previous.get("bucketUploadMax", 0.0),
-                )
-            return bandwidth_response_locked(now, include_history=include_history)
-
-        interface = str(previous.get("interface", ""))
-        if not interface:
-            interface = default_network_interface()
-        if not interface:
-            return bandwidth_response_locked(now, include_history=include_history)
-        try:
-            rx_bytes, tx_bytes = interface_byte_counters(interface)
-        except (OSError, ValueError):
-            interface = default_network_interface()
-            try:
-                rx_bytes, tx_bytes = interface_byte_counters(interface)
-            except (OSError, ValueError):
-                BANDWIDTH_STATE["interface"] = ""
-                return bandwidth_response_locked(now, include_history=include_history)
-
-        forward_available, forward_counters = read_kernel_counters_with_status()
-        valid_delta = (
-            previous.get("interface") == interface
-            and 0.5 <= elapsed <= BANDWIDTH_SAMPLE_INTERVAL * 4
-            and rx_bytes >= int(previous.get("rx", 0))
-            and tx_bytes >= int(previous.get("tx", 0))
-        )
-        download_mbps = float(previous.get("downloadMbps", 0.0))
-        upload_mbps = float(previous.get("uploadMbps", 0.0))
-        if valid_delta:
-            rx_delta = rx_bytes - int(previous["rx"])
-            tx_delta = tx_bytes - int(previous["tx"])
-            if forward_available and previous.get("forwardCountersAvailable"):
-                forward_deltas = forwarding_byte_deltas(previous.get("forwardCounters", {}), forward_counters)
-                download_delta, upload_delta = classify_bandwidth_bytes(
-                    rx_delta,
-                    tx_delta,
-                    forward_deltas["upload"],
-                    forward_deltas["download"],
-                )
-            else:
-                download_delta, upload_delta = rx_delta, tx_delta
-            download_mbps = download_delta * 8 / elapsed / 1_000_000
-            upload_mbps = upload_delta * 8 / elapsed / 1_000_000
-
-        bucket_timestamp = (int(now) // BANDWIDTH_BUCKET_SECONDS) * BANDWIDTH_BUCKET_SECONDS
-        previous_bucket = int(previous.get("bucketTimestamp", 0) or 0)
-        if previous_bucket != bucket_timestamp:
-            persist_bandwidth_bucket(
-                previous_bucket,
-                previous.get("bucketDownloadMax", 0.0),
-                previous.get("bucketUploadMax", 0.0),
-            )
-            bucket_download_max = download_mbps if valid_delta else 0.0
-            bucket_upload_max = upload_mbps if valid_delta else 0.0
-        else:
-            bucket_download_max = max(float(previous.get("bucketDownloadMax", 0.0)), download_mbps) if valid_delta else float(previous.get("bucketDownloadMax", 0.0))
-            bucket_upload_max = max(float(previous.get("bucketUploadMax", 0.0)), upload_mbps) if valid_delta else float(previous.get("bucketUploadMax", 0.0))
-
-        BANDWIDTH_STATE.update(
-            {
-                "interface": interface,
-                "timestamp": now,
-                "rx": rx_bytes,
-                "tx": tx_bytes,
-                "forwardCounters": forward_counters if forward_available else {},
-                "forwardCountersAvailable": forward_available,
-                "downloadMbps": download_mbps,
-                "uploadMbps": upload_mbps,
-                "bucketTimestamp": bucket_timestamp,
-                "bucketDownloadMax": bucket_download_max,
-                "bucketUploadMax": bucket_upload_max,
-            }
-        )
-        if persist:
-            persist_bandwidth_bucket(bucket_timestamp, bucket_download_max, bucket_upload_max)
-        return bandwidth_response_locked(now, include_history=include_history)
-
-
 def empty_counter():
     return {"upload": {"packets": 0, "bytes": 0}, "download": {"packets": 0, "bytes": 0}}
 
@@ -1943,7 +1989,7 @@ def parse_kernel_counters(out):
     current = None
     direction = None
     for line in out.splitlines():
-        marker = re.search(r"META_COUNTER_(UPLOAD|DOWNLOAD)\|(\d+)\|([0-9.]+)\|(\d+)", line)
+        marker = re.search(r'META_COUNTER_(UPLOAD|DOWNLOAD)\|(\d+)\|([^|" ]+)\|(\d+)', line)
         if marker:
             current = f"{marker.group(2)}|{marker.group(3)}|{marker.group(4)}"
             direction = "upload" if marker.group(1) == "UPLOAD" else "download"
@@ -1957,10 +2003,19 @@ def parse_kernel_counters(out):
 
 
 def read_kernel_counters_with_status():
-    result = run_nft(["list", "table", "ip", TABLE_NAME], timeout=2)
-    if result.returncode != 0:
-        return False, {}
-    return True, parse_kernel_counters(result.stdout)
+    merged = {}
+    available = False
+    for family in ("ip", "ip6"):
+        result = run_nft(["list", "table", family, TABLE_NAME], timeout=2)
+        if result.returncode != 0:
+            continue
+        available = True
+        for key, value in parse_kernel_counters(result.stdout).items():
+            item = merged.setdefault(key, empty_counter())
+            for direction in ("upload", "download"):
+                item[direction]["packets"] += value[direction]["packets"]
+                item[direction]["bytes"] += value[direction]["bytes"]
+    return available, merged
 
 
 def read_kernel_counters():
@@ -1977,53 +2032,6 @@ def persisted_rule_activity():
         return {}
     activity = saved.get("activity", {}) if isinstance(saved, dict) and saved.get("version") == 2 else {}
     return {key: nonnegative_int(value) for key, value in activity.items()} if isinstance(activity, dict) else {}
-
-
-def rule_rate_snapshot():
-    with RULE_RATE_LOCK:
-        now = time.time()
-        previous = RULE_RATE_STATE
-        elapsed = now - float(previous.get("timestamp", 0) or 0)
-        if previous.get("timestamp") and elapsed < RULE_RATE_MIN_INTERVAL:
-            return {
-                "available": bool(previous.get("available")),
-                "sampledAt": now,
-                "rates": previous.get("rates", {}),
-            }
-
-        available, current = read_kernel_counters_with_status()
-        if not available:
-            RULE_RATE_STATE["available"] = False
-            return {"available": False, "sampledAt": now, "rates": previous.get("rates", {})}
-
-        old_counters = previous.get("counters", {})
-        activity = dict(previous.get("activity", {}))
-        if not previous.get("timestamp"):
-            activity.update(persisted_rule_activity())
-        valid_delta = bool(previous.get("timestamp")) and 0.5 <= elapsed <= 5
-        rates = {}
-
-        for key, value in current.items():
-            old = normalize_counter(old_counters.get(key, {}))
-            current_counter = normalize_counter(value)
-            direction_rates = {}
-            traffic_delta = 0
-            for direction in ("upload", "download"):
-                current_bytes = current_counter[direction]["bytes"]
-                old_bytes = old[direction]["bytes"]
-                delta = current_bytes - old_bytes if current_bytes >= old_bytes else current_bytes
-                delta = max(0, delta) if valid_delta else 0
-                traffic_delta += delta
-                direction_rates[f"{direction}Bps"] = round(delta / elapsed, 1) if valid_delta else 0.0
-            if traffic_delta > 0:
-                activity[key] = int(now)
-            direction_rates["active"] = now - int(activity.get(key, 0)) <= RULE_ACTIVITY_WINDOW_SECONDS
-            rates[key] = direction_rates
-
-        RULE_RATE_STATE.update(
-            {"timestamp": now, "counters": current, "activity": activity, "rates": rates, "available": True}
-        )
-        return {"available": True, "sampledAt": now, "rates": rates}
 
 
 def read_stats_state(current):
@@ -2108,7 +2116,7 @@ def nft_counters():
         return result, hourly_history(delta_total)
 
 
-def enforce_rule_policies(counters=None, now=None):
+def _enforce_rule_policies(counters=None, now=None):
     now = int(now or policy_now())
     rules = parse_rules()
     original_rules = [dict(rule) for rule in rules]
@@ -2132,7 +2140,9 @@ def enforce_rule_policies(counters=None, now=None):
                 rule["enabled"] = effective
                 rules_changed = True
             if policy.get("manageFirewall"):
-                (open_ports if effective else close_ports).add(rule["lport"])
+                (open_ports if effective else close_ports).add(
+                    (rule["lport"], rule.get("protocol", "tcp+udp")) if effective else rule["lport"]
+                )
         if policies_changed:
             save_rule_policies(policies)
         if rules_changed:
@@ -2148,6 +2158,11 @@ def enforce_rule_policies(counters=None, now=None):
                 raise
         sync_policy_firewall(open_ports, close_ports)
     return rules, policies
+
+
+def enforce_rule_policies(counters=None, now=None):
+    with CONFIG_LOCK:
+        return _enforce_rule_policies(counters=counters, now=now)
 
 
 def parse_port_tokens(tokens):
@@ -2176,7 +2191,7 @@ def parse_port_tokens(tokens):
 def expand_forward(payload):
     ip = normalize_host(payload.get("ip", ""))
     if not ip:
-        raise ValueError("目标主机必须是有效的 IPv4 地址或域名")
+        raise ValueError("目标主机必须是有效的 IPv4、IPv6 地址或域名")
     in_ports = parse_port_tokens(payload.get("ports", []))
     mode = payload.get("mode", "same")
     if mode == "same":
@@ -2193,12 +2208,13 @@ def expand_forward(payload):
     stats_mode = payload.get("statsMode", "total")
     if stats_mode not in ("upload", "download", "total"):
         raise ValueError("统计口径无效")
+    protocol = normalize_rule_protocol(payload.get("protocol", "tcp+udp"))
     batch = len(in_ports) > 1
     target_alias = next((target["alias"] for target in read_targets() if target["ip"] == ip), ip)
     rules = []
     for lp, dp in zip(in_ports, out_ports):
         alias = f"{prefix}-{lp}" if prefix and batch else prefix or f"{target_alias}:{lp}"
-        rules.append({"lport": lp, "ip": ip, "dport": dp, "alias": alias, "desc": desc, "statsMode": stats_mode, "enabled": True})
+        rules.append({"lport": lp, "ip": ip, "dport": dp, "alias": alias, "desc": desc, "statsMode": stats_mode, "protocol": protocol, "enabled": True})
     return rules
 
 
@@ -2228,7 +2244,7 @@ def add_rules(payload):
         reload_rules()
         if open_firewall:
             sync_policy_firewall(
-                [rule["lport"] for rule in new_rules if rule.get("enabled")],
+                [(rule["lport"], rule.get("protocol", "tcp+udp")) for rule in new_rules if rule.get("enabled")],
                 [rule["lport"] for rule in new_rules if not rule.get("enabled")],
             )
     except Exception:
@@ -2279,8 +2295,14 @@ def update_rule(payload):
         write_rules(rest + new_rules)
         save_rule_policies(new_policies)
         reload_rules()
-        close_ports = [old_rule["lport"]] if old_rule and old_rule["lport"] != new_rules[0]["lport"] and old_policy and old_policy.get("manageFirewall") else []
-        open_ports = [new_rules[0]["lport"]] if policy.get("manageFirewall") and new_rules[0].get("enabled") else []
+        firewall_identity_changed = bool(
+            old_rule and (
+                old_rule["lport"] != new_rules[0]["lport"]
+                or old_rule.get("protocol", "tcp+udp") != new_rules[0].get("protocol", "tcp+udp")
+            )
+        )
+        close_ports = [old_rule["lport"]] if firewall_identity_changed and old_policy and old_policy.get("manageFirewall") else []
+        open_ports = [(new_rules[0]["lport"], new_rules[0].get("protocol", "tcp+udp"))] if policy.get("manageFirewall") and new_rules[0].get("enabled") else []
         if policy.get("manageFirewall") and not new_rules[0].get("enabled"):
             close_ports.append(new_rules[0]["lport"])
         sync_policy_firewall(open_ports, close_ports)
@@ -2396,24 +2418,25 @@ def dashboard():
             "periodTotalBytes": period_usage["total"],
             "periodUsageBytes": period_usage["selected"],
         })
-    return {"username": read_auth()[0], "targets": targets, "rules": enriched, "history": history, "bandwidth": bandwidth_status(include_history=True), "settings": read_settings(), "firewall": {"ports": read_firewall_ports(), "baselinePorts": [item["port"] for item in firewall_baseline_ports()], "enabled": os.path.exists(FIREWALL_CONF)}, "stats": {"totalBytes": total_bytes, "ruleCount": len(rules), "targetCount": len(targets), "activeCount": active, "localIp": local_ip(), "port": PORT}}
+    return {"username": read_auth()[0], "targets": targets, "rules": enriched, "history": history, "settings": read_settings(), "firewall": {"ports": read_firewall_ports(), "baselinePorts": [item["port"] for item in firewall_baseline_ports()], "enabled": os.path.exists(FIREWALL_CONF)}, "stats": {"totalBytes": total_bytes, "ruleCount": len(rules), "targetCount": len(targets), "activeCount": active, "localIp": local_ip(), "port": PORT}}
 
 
 HTML = r"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>nft-manager</title>
 <style>
-:root{color-scheme:dark;--bg:#050607;--panel:#17181c;--panel2:#1f2026;--surface:#111318;--surface2:#101217;--sidebar:#020303;--line:#343640;--line-soft:#2a2d35;--item-bg:#10141a;--item-border:#3d4552;--text:#f5f7fb;--muted:#8e96a3;--nav-text:#d9dde7;--nav-active-bg:#112846;--nav-active-text:#55a8ff;--nav-hover-bg:#0d1b2d;--button-bg:#243b63;--button-text:#fff;--trace-bg:#222b2e;--trace-text:#e3dac5;--glass:rgba(5,6,7,.94);--tab-glass:rgba(9,10,12,.96);--pill-bg:#11351f;--pill-text:#68f0a4;--upload:#46a6ff;--download:#20d98a;--traffic-line:#9b7cff;--traffic-fill:rgba(155,124,255,.16);--bandwidth-upload:#c084fc;--bandwidth-download:#2dd4bf;--total:#b779ff;--blue:#0877ff;--green:#1ddb78;--orange:#ff9f1a;--purple:#8e4cff;--danger:#ff5a66}
-:root[data-theme=light]{color-scheme:light;--bg:#f4f6f9;--panel:#fff;--panel2:#fff;--surface:#f8fafc;--surface2:#fff;--sidebar:#fff;--line:#d7dde7;--line-soft:#e6eaf0;--item-bg:#fff;--item-border:#c8d1df;--text:#172033;--muted:#697487;--nav-text:#3f4a5c;--nav-active-bg:#e8f1ff;--nav-active-text:#075fbd;--nav-hover-bg:#f1f5fb;--button-bg:#e7eef8;--button-text:#25334a;--trace-bg:#152126;--trace-text:#f1eadb;--glass:rgba(255,255,255,.94);--tab-glass:rgba(255,255,255,.96);--pill-bg:#e4f6ec;--pill-text:#087a4d;--upload:#176fc1;--download:#087a4d;--traffic-line:#6d3bd1;--traffic-fill:rgba(109,59,209,.12);--bandwidth-upload:#7e22ce;--bandwidth-download:#0f766e;--total:#7138c7;--green:#087a4d;--purple:#7138c7;--danger:#e23f4d}
-@media(prefers-color-scheme:light){:root[data-theme=system]{color-scheme:light;--bg:#f4f6f9;--panel:#fff;--panel2:#fff;--surface:#f8fafc;--surface2:#fff;--sidebar:#fff;--line:#d7dde7;--line-soft:#e6eaf0;--item-bg:#fff;--item-border:#c8d1df;--text:#172033;--muted:#697487;--nav-text:#3f4a5c;--nav-active-bg:#e8f1ff;--nav-active-text:#075fbd;--nav-hover-bg:#f1f5fb;--button-bg:#e7eef8;--button-text:#25334a;--trace-bg:#152126;--trace-text:#f1eadb;--glass:rgba(255,255,255,.94);--tab-glass:rgba(255,255,255,.96);--pill-bg:#e4f6ec;--pill-text:#087a4d;--upload:#176fc1;--download:#087a4d;--traffic-line:#6d3bd1;--traffic-fill:rgba(109,59,209,.12);--bandwidth-upload:#7e22ce;--bandwidth-download:#0f766e;--total:#7138c7;--green:#087a4d;--purple:#7138c7;--danger:#e23f4d}}
+:root{color-scheme:dark;--bg:#050607;--panel:#17181c;--panel2:#1f2026;--surface:#111318;--surface2:#101217;--sidebar:#020303;--line:#343640;--line-soft:#2a2d35;--item-bg:#10141a;--item-border:#3d4552;--text:#f5f7fb;--muted:#8e96a3;--nav-text:#d9dde7;--nav-active-bg:#112846;--nav-active-text:#55a8ff;--nav-hover-bg:#0d1b2d;--button-bg:#243b63;--button-text:#fff;--trace-bg:#222b2e;--trace-text:#e3dac5;--glass:rgba(5,6,7,.94);--tab-glass:rgba(9,10,12,.96);--pill-bg:#11351f;--pill-text:#68f0a4;--upload:#46a6ff;--download:#20d98a;--traffic-line:#9b7cff;--traffic-fill:rgba(155,124,255,.16);--total:#b779ff;--blue:#0877ff;--green:#1ddb78;--orange:#ff9f1a;--purple:#8e4cff;--danger:#ff5a66}
+:root[data-theme=light]{color-scheme:light;--bg:#f4f6f9;--panel:#fff;--panel2:#fff;--surface:#f8fafc;--surface2:#fff;--sidebar:#fff;--line:#d7dde7;--line-soft:#e6eaf0;--item-bg:#fff;--item-border:#c8d1df;--text:#172033;--muted:#697487;--nav-text:#3f4a5c;--nav-active-bg:#e8f1ff;--nav-active-text:#075fbd;--nav-hover-bg:#f1f5fb;--button-bg:#e7eef8;--button-text:#25334a;--trace-bg:#152126;--trace-text:#f1eadb;--glass:rgba(255,255,255,.94);--tab-glass:rgba(255,255,255,.96);--pill-bg:#e4f6ec;--pill-text:#087a4d;--upload:#176fc1;--download:#087a4d;--traffic-line:#6d3bd1;--traffic-fill:rgba(109,59,209,.12);--total:#7138c7;--green:#087a4d;--purple:#7138c7;--danger:#e23f4d}
+@media(prefers-color-scheme:light){:root[data-theme=system]{color-scheme:light;--bg:#f4f6f9;--panel:#fff;--panel2:#fff;--surface:#f8fafc;--surface2:#fff;--sidebar:#fff;--line:#d7dde7;--line-soft:#e6eaf0;--item-bg:#fff;--item-border:#c8d1df;--text:#172033;--muted:#697487;--nav-text:#3f4a5c;--nav-active-bg:#e8f1ff;--nav-active-text:#075fbd;--nav-hover-bg:#f1f5fb;--button-bg:#e7eef8;--button-text:#25334a;--trace-bg:#152126;--trace-text:#f1eadb;--glass:rgba(255,255,255,.94);--tab-glass:rgba(255,255,255,.96);--pill-bg:#e4f6ec;--pill-text:#087a4d;--upload:#176fc1;--download:#087a4d;--traffic-line:#6d3bd1;--traffic-fill:rgba(109,59,209,.12);--total:#7138c7;--green:#087a4d;--purple:#7138c7;--danger:#e23f4d}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 -apple-system,BlinkMacSystemFont,Segoe UI,Arial,"Microsoft YaHei",sans-serif}
 button,input,select,textarea{font:inherit}button{cursor:pointer;border:0;border-radius:6px;background:#243b63;color:#fff;padding:9px 14px}button:disabled{cursor:not-allowed;opacity:.65}button.primary{background:var(--blue)}button.danger{background:var(--danger)}button.ghost{background:#2b2d35}.login{height:100vh;display:grid;place-items:center}.login form{width:360px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:28px}.login input{width:100%;margin:8px 0 14px;padding:12px;border-radius:6px;border:1px solid var(--line);background:#111318;color:#fff}
 .app{display:flex;min-height:100vh}.side{width:238px;background:#020303;border-right:1px solid #2a2d35;padding:28px 16px;position:fixed;inset:0 auto 0 0}.brand{font-weight:800;font-size:18px;margin-bottom:2px}.ver{font-size:12px;color:var(--muted);margin-bottom:34px}.nav button{width:100%;text-align:left;margin:5px 0;background:transparent;color:var(--nav-text);transition:background .16s,color .16s,box-shadow .16s}.nav button:hover{background:var(--nav-hover-bg)}.nav button.active{background:var(--nav-active-bg);color:var(--nav-active-text);box-shadow:inset 3px 0 0 var(--nav-active-text);font-weight:700}.foot{position:absolute;bottom:18px;color:#737b89;font-size:12px;left:70px}
 .main{margin-left:238px;flex:1;min-width:0}.top{height:54px;border-bottom:1px solid #2a2d35;display:flex;align-items:center;justify-content:flex-end;padding:0 26px}.user-menu{position:relative}.user-menu summary{list-style:none;cursor:pointer;font-weight:700;padding:8px 3px;user-select:none}.user-menu summary::-webkit-details-marker{display:none}.user-menu summary:focus-visible{outline:2px solid var(--blue);outline-offset:3px;border-radius:4px}.user-menu-popover{position:absolute;z-index:18;right:0;top:calc(100% + 7px);width:190px;padding:7px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);box-shadow:0 14px 34px rgba(0,0,0,.32)}.user-menu-popover button{width:100%;display:flex;align-items:center;gap:9px;padding:10px 11px;text-align:left;background:transparent;color:var(--text)}.user-menu-popover button:hover{background:var(--nav-hover-bg)}.user-menu-popover button.logout{color:var(--danger)}.mobile-brand{display:none;font-weight:800;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.nav-icon{display:none}
-.content{padding:18px 24px 40px}.page-with-fabs{min-height:calc(100vh - 112px);padding-bottom:190px}.cards{display:grid;grid-template-columns:repeat(4,minmax(160px,1fr));gap:14px}.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px}.card h3{font-size:14px;margin:0 0 14px}.big{font-size:25px;font-weight:800}.bar{height:5px;background:linear-gradient(90deg,var(--blue),#b54cff);border-radius:10px;margin-top:14px}.panel{margin-top:20px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px}.panel h2{margin:0 0 14px;font-size:22px}.chart-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.chart-pair>.panel{min-width:0}.chart-panel-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px}.bandwidth-live{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px 12px;font-size:12px;font-weight:700}.bandwidth-live .download{color:var(--bandwidth-download)}.bandwidth-live .upload{color:var(--bandwidth-upload)}.bandwidth-interface{width:100%;color:var(--muted);font-weight:500;text-align:right}.chart-legend{display:flex;justify-content:flex-end;gap:14px;margin:-4px 2px 4px;color:var(--muted);font-size:12px}.chart-legend span{display:inline-flex;align-items:center;gap:6px}.chart-legend i{width:16px;height:3px;border-radius:3px}.chart-legend .download i{background:var(--bandwidth-download)}.chart-legend .upload i{background:var(--bandwidth-upload)}.toolbar{display:flex;gap:10px;align-items:center;margin-bottom:14px}.rule-groups{display:grid;gap:14px}.rule-group{min-width:0;border:1px solid var(--line);border-radius:8px;background:var(--panel);overflow:hidden}.rule-group-toggle{width:100%;min-height:54px;padding:10px 14px;border-radius:0;background:var(--surface);color:var(--text);display:flex;align-items:center;gap:11px;text-align:left}.rule-group-toggle:hover{background:var(--nav-hover-bg)}.rule-group-toggle:focus-visible{position:relative;outline:2px solid var(--blue);outline-offset:-2px}.rule-group-chevron{width:18px;color:var(--nav-active-text);font-size:17px;line-height:1;text-align:center}.rule-group-title{min-width:0;display:flex;align-items:baseline;gap:10px;flex:1}.rule-group-title strong{font-size:15px}.rule-group-ip{color:var(--muted);font-variant-numeric:tabular-nums}.rule-group-count{flex:none;color:var(--muted);font-size:12px}.rule-group-body{border-top:1px solid var(--line-soft)}.rule-group .rule-table-wrap{border:0;border-radius:0}.rule-group .rule-grid{padding:12px}.rule-table-wrap{border:1px solid var(--line);border-radius:8px;overflow:auto}.table{width:100%;border-collapse:collapse}.table th,.table td{border-bottom:1px solid #2a2d35;padding:10px;text-align:left}.table tr:last-child td{border-bottom:0}.muted{color:var(--muted)}.pill{display:inline-flex;gap:6px;background:#11351f;color:#68f0a4;border-radius:5px;padding:4px 8px;font-weight:700}.status{color:var(--muted)}.status.on{color:var(--green);font-weight:700}.metric.upload{color:#46a6ff}.metric.download{color:#20d98a}.metric.total{color:#b779ff}.actions{display:flex;align-items:center;gap:8px}.actions .switch{margin-right:12px}.actions button{padding:6px 10px;margin:0}.hidden{display:none!important}.view-switch{display:flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}.view-switch button{border-radius:0;background:#17181c;padding:7px 11px}.view-switch button.active{background:#1d4d8a}.switch{position:relative;display:inline-flex;width:38px;height:22px;vertical-align:middle;flex:none}.switch input{opacity:0;width:0;height:0}.slider{position:absolute;inset:0;background:#4a252a;border-radius:22px}.slider:before{content:'';position:absolute;width:16px;height:16px;left:3px;top:3px;border-radius:50%;background:#fff;transition:.2s}.switch input:checked+.slider{background:#16855b}.switch input:checked+.slider:before{transform:translateX(16px)}.rule-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}.rule-card{border:1px solid var(--line);background:#111318;padding:14px;border-radius:8px}.rule-card.disabled{opacity:.6}.rule-card-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.rule-card h3{font-size:15px;margin:0 0 8px}.rule-card .route{color:#cdd4e0;margin:7px 0}.rule-card .metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;border-top:1px solid #2a2d35;padding-top:10px;margin-top:10px}.rule-card .metrics span{font-size:12px}.rule-card .actions{margin-top:14px}.chart-wrap{position:relative;touch-action:pan-y}.chart-svg{display:block;width:100%;height:300px}.chart-grid{stroke:var(--line);stroke-dasharray:3 4}.chart-axis{stroke:var(--muted);stroke-width:1.4}.chart-line{fill:none;stroke:var(--traffic-line);stroke-width:3}.chart-line.bandwidth-download{stroke:var(--bandwidth-download);stroke-width:2.5}.chart-line.bandwidth-upload{stroke:var(--bandwidth-upload);stroke-width:2.5}.chart-fill{fill:var(--traffic-fill)}.chart-label{fill:var(--muted);font-size:11px}.chart-axis-title{fill:var(--text);font-size:12px;font-weight:700}.chart-hover-guide{display:none;stroke:var(--muted);stroke-width:1;stroke-dasharray:4 3;pointer-events:none}.chart-hover-dot{display:none;stroke:var(--panel);stroke-width:3;pointer-events:none}.chart-hover-dot.traffic{fill:var(--traffic-line)}.chart-hover-dot.download{fill:var(--bandwidth-download)}.chart-hover-dot.upload{fill:var(--bandwidth-upload)}.chart-tooltip{position:absolute;z-index:3;display:none;min-width:150px;max-width:230px;padding:9px 11px;border:1px solid var(--line);border-radius:7px;background:var(--panel2);color:var(--text);box-shadow:0 10px 26px rgba(0,0,0,.28);font-size:12px;line-height:1.55;pointer-events:none}.chart-tooltip.show{display:block}.chart-tooltip-time{margin-bottom:3px;color:var(--muted);font-weight:700}.chart-tooltip-row{display:flex;justify-content:space-between;gap:16px;white-space:nowrap}.chart-tooltip-row b{font-variant-numeric:tabular-nums}.chart-tooltip-row.traffic b{color:var(--traffic-line)}.chart-tooltip-row.download b{color:var(--bandwidth-download)}.chart-tooltip-row.upload b{color:var(--bandwidth-upload)}.fab-stack{position:fixed;z-index:7;right:24px;bottom:24px;display:flex;flex-direction:column;align-items:flex-end;gap:10px}.fab{min-width:112px;height:46px;padding:0 15px;border:1px solid rgba(105,173,255,.45);border-radius:23px;background:rgba(17,40,70,.94);color:#eaf3ff;display:flex;align-items:center;justify-content:flex-start;gap:9px;box-shadow:0 10px 28px rgba(0,0,0,.3);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}.fab:hover{background:#164b83}.fab.primary{border-color:rgba(8,119,255,.72);background:var(--blue)}.fab-icon{display:grid;place-items:center;width:20px;height:20px;font-size:18px;font-weight:800;line-height:1}.fab-label{font-size:13px;font-weight:700;white-space:nowrap}
-.modal{position:fixed;inset:0;background:rgba(0,0,0,.58);display:grid;place-items:center;z-index:20}.dialog{width:min(720px,92vw);max-height:88vh;overflow:auto;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:20px}.dialog.trace-dialog{width:min(980px,95vw)}.dialog.rules-dialog{width:min(1240px,96vw)}.dialog-copy{margin:0 0 22px;color:#d7dde8}.dialog-actions{display:flex;align-items:center;justify-content:flex-end;gap:14px;margin-top:18px}.trace-output{margin:12px 0 18px;max-height:62vh;overflow:auto;padding:14px;border:1px solid var(--line);border-radius:6px;background:#222b2e;color:#e3dac5;white-space:pre-wrap;tab-size:4;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}.trace-output a{color:#68c8d6;text-decoration:underline;text-underline-offset:2px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.field{margin-bottom:12px}.field label{display:block;color:#cbd1dc;margin-bottom:6px}.field input,.field select,.field textarea{width:100%;padding:10px;border-radius:6px;border:1px solid var(--line);background:#101217;color:#fff}.firewall-check{display:flex!important;align-items:center;gap:9px;padding:11px 12px;border:1px solid #356aa0;border-radius:6px;background:rgba(8,119,255,.1);color:#dbeafe!important;cursor:pointer}.firewall-check input{width:16px!important;height:16px;margin:0;accent-color:var(--blue)}.error-box{display:none;margin:0 0 12px;padding:10px 12px;border:1px solid rgba(255,90,102,.55);border-radius:6px;background:rgba(255,90,102,.12);color:#ff9aa3}.error-box.show{display:block}.toast{position:fixed;right:22px;top:18px;z-index:30;max-width:min(460px,calc(100vw - 44px));padding:12px 14px;border:1px solid rgba(255,90,102,.55);border-radius:8px;background:#2a1116;color:#ffd7dc;box-shadow:0 12px 30px rgba(0,0,0,.35)}.count-button{padding:2px 8px;background:rgba(8,119,255,.14);color:#69adff;border:1px solid rgba(8,119,255,.35)}.tags{min-height:42px;border:1px solid var(--line);background:#101217;border-radius:6px;padding:5px;display:flex;gap:6px;flex-wrap:wrap}.tag{background:#e9eef8;color:#243040;border-radius:4px;padding:4px 8px}.tag button{background:transparent;color:#667085;padding:0 0 0 6px}.tag-input{min-width:120px;flex:1;border:0!important;background:transparent!important;padding:5px!important}.preview{background:#101217;border:1px solid var(--line);border-radius:6px;padding:10px;max-height:160px;overflow:auto;color:#d7dde8}.chart{height:260px;border:1px dashed #3c414d;border-radius:8px;background:linear-gradient(180deg,rgba(128,76,255,.18),transparent)}.live-rate{display:inline-flex;align-items:center;gap:10px;white-space:nowrap;font-weight:700;font-variant-numeric:tabular-nums}.live-rate .upload{color:var(--upload)}.live-rate .download{color:var(--download)}.live-rate-slot{min-width:150px}.rule-card .live-rate-slot{display:block;min-width:0;margin-top:9px}.mobile-rate-cell,.mobile-rate-card{display:none!important}.probe-pill{display:inline-flex;align-items:center;gap:6px;min-width:96px;padding:4px 9px;border-radius:999px;background:rgba(142,150,163,.14);color:#aeb5c0;white-space:nowrap}.probe-pill i{width:7px;height:7px;border-radius:50%;background:currentColor;box-shadow:0 0 0 0 currentColor;animation:probe-pulse 1.8s infinite}.probe-pill b{font-variant-numeric:tabular-nums}.probe-pill.good{background:rgba(29,219,120,.14);color:#58e69d}.probe-pill.warn{background:rgba(255,205,65,.15);color:#ffd262}.probe-pill.slow{background:rgba(255,159,26,.16);color:#ffae43}.probe-pill.bad{background:rgba(255,90,102,.16);color:#ff8791}.probe-pill.off{background:rgba(142,150,163,.12);color:#9aa2ae}.probe-pill.pending i{animation:none}@keyframes probe-pulse{0%,100%{box-shadow:0 0 0 0 currentColor}50%{box-shadow:0 0 0 4px transparent}}
+.content{padding:18px 24px 40px}.page-with-fabs{min-height:calc(100vh - 112px);padding-bottom:190px}.cards{display:grid;grid-template-columns:repeat(4,minmax(160px,1fr));gap:14px}.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px}.card h3{font-size:14px;margin:0 0 14px}.big{font-size:25px;font-weight:800}.bar{height:5px;background:linear-gradient(90deg,var(--blue),#b54cff);border-radius:10px;margin-top:14px}.panel{margin-top:20px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px}.panel h2{margin:0 0 14px;font-size:22px}.chart-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.chart-pair>.panel{min-width:0}.chart-panel-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px}.toolbar{display:flex;gap:10px;align-items:center;margin-bottom:14px}.rule-groups{display:grid;gap:14px}.rule-group{min-width:0;border:1px solid var(--line);border-radius:8px;background:var(--panel);overflow:hidden}.rule-group-toggle{width:100%;min-height:54px;padding:10px 14px;border-radius:0;background:var(--surface);color:var(--text);display:flex;align-items:center;gap:11px;text-align:left}.rule-group-toggle:hover{background:var(--nav-hover-bg)}.rule-group-toggle:focus-visible{position:relative;outline:2px solid var(--blue);outline-offset:-2px}.rule-group-chevron{width:18px;color:var(--nav-active-text);font-size:17px;line-height:1;text-align:center}.rule-group-title{min-width:0;display:flex;align-items:baseline;gap:10px;flex:1}.rule-group-title strong{font-size:15px}.rule-group-ip{color:var(--muted);font-variant-numeric:tabular-nums}.rule-group-count{flex:none;color:var(--muted);font-size:12px}.rule-group-body{border-top:1px solid var(--line-soft)}.rule-group .rule-table-wrap{border:0;border-radius:0}.rule-group .rule-grid{padding:12px}.rule-table-wrap{border:1px solid var(--line);border-radius:8px;overflow:auto}.table{width:100%;border-collapse:collapse}.table th,.table td{border-bottom:1px solid #2a2d35;padding:10px;text-align:left}.table tr:last-child td{border-bottom:0}.muted{color:var(--muted)}.pill{display:inline-flex;gap:6px;background:#11351f;color:#68f0a4;border-radius:5px;padding:4px 8px;font-weight:700}.status{color:var(--muted)}.status.on{color:var(--green);font-weight:700}.metric.upload{color:#46a6ff}.metric.download{color:#20d98a}.metric.total{color:#b779ff}.actions{display:flex;align-items:center;gap:8px}.actions .switch{margin-right:12px}.actions button{padding:6px 10px;margin:0}.hidden{display:none!important}.view-switch{display:flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}.view-switch button{border-radius:0;background:#17181c;padding:7px 11px}.view-switch button.active{background:#1d4d8a}.switch{position:relative;display:inline-flex;width:38px;height:22px;vertical-align:middle;flex:none}.switch input{opacity:0;width:0;height:0}.slider{position:absolute;inset:0;background:#4a252a;border-radius:22px}.slider:before{content:'';position:absolute;width:16px;height:16px;left:3px;top:3px;border-radius:50%;background:#fff;transition:.2s}.switch input:checked+.slider{background:#16855b}.switch input:checked+.slider:before{transform:translateX(16px)}.rule-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}.rule-card{border:1px solid var(--line);background:#111318;padding:14px;border-radius:8px}.rule-card.disabled{opacity:.6}.rule-card-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.rule-card h3{font-size:15px;margin:0 0 8px}.rule-card .route{color:#cdd4e0;margin:7px 0}.rule-card .metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;border-top:1px solid #2a2d35;padding-top:10px;margin-top:10px}.rule-card .metrics span{font-size:12px}.rule-card .actions{margin-top:14px}.chart-wrap{position:relative;touch-action:pan-y}.chart-svg{display:block;width:100%;height:300px}.chart-grid{stroke:var(--line);stroke-dasharray:3 4}.chart-axis{stroke:var(--muted);stroke-width:1.4}.chart-line{fill:none;stroke:var(--traffic-line);stroke-width:3}.chart-fill{fill:var(--traffic-fill)}.chart-label{fill:var(--muted);font-size:11px}.chart-axis-title{fill:var(--text);font-size:12px;font-weight:700}.chart-hover-guide{display:none;stroke:var(--muted);stroke-width:1;stroke-dasharray:4 3;pointer-events:none}.chart-hover-dot{display:none;stroke:var(--panel);stroke-width:3;pointer-events:none}.chart-hover-dot.traffic{fill:var(--traffic-line)}.chart-tooltip{position:absolute;z-index:3;display:none;min-width:150px;max-width:230px;padding:9px 11px;border:1px solid var(--line);border-radius:7px;background:var(--panel2);color:var(--text);box-shadow:0 10px 26px rgba(0,0,0,.28);font-size:12px;line-height:1.55;pointer-events:none}.chart-tooltip.show{display:block}.chart-tooltip-time{margin-bottom:3px;color:var(--muted);font-weight:700}.chart-tooltip-row{display:flex;justify-content:space-between;gap:16px;white-space:nowrap}.chart-tooltip-row b{font-variant-numeric:tabular-nums}.chart-tooltip-row.traffic b{color:var(--traffic-line)}.fab-stack{position:fixed;z-index:7;right:24px;bottom:24px;display:flex;flex-direction:column;align-items:flex-end;gap:10px}.fab{min-width:112px;height:46px;padding:0 15px;border:1px solid rgba(105,173,255,.45);border-radius:23px;background:rgba(17,40,70,.94);color:#eaf3ff;display:flex;align-items:center;justify-content:flex-start;gap:9px;box-shadow:0 10px 28px rgba(0,0,0,.3);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}.fab:hover{background:#164b83}.fab.primary{border-color:rgba(8,119,255,.72);background:var(--blue)}.fab-icon{display:grid;place-items:center;width:20px;height:20px;font-size:18px;font-weight:800;line-height:1}.fab-label{font-size:13px;font-weight:700;white-space:nowrap}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.58);display:grid;place-items:center;z-index:20}.dialog{width:min(720px,92vw);max-height:88vh;overflow:auto;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:20px}.dialog.trace-dialog{width:min(980px,95vw)}.dialog.rules-dialog{width:min(1240px,96vw)}.dialog-copy{margin:0 0 22px;color:#d7dde8}.dialog-actions{display:flex;align-items:center;justify-content:flex-end;gap:14px;margin-top:18px}.trace-output{margin:12px 0 18px;max-height:62vh;overflow:auto;padding:14px;border:1px solid var(--line);border-radius:6px;background:#222b2e;color:#e3dac5;white-space:pre-wrap;tab-size:4;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}.trace-output a{color:#68c8d6;text-decoration:underline;text-underline-offset:2px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.field{margin-bottom:12px}.field label{display:block;color:#cbd1dc;margin-bottom:6px}.field input,.field select,.field textarea{width:100%;padding:10px;border-radius:6px;border:1px solid var(--line);background:#101217;color:#fff}.firewall-check{display:flex!important;align-items:center;gap:9px;padding:11px 12px;border:1px solid #356aa0;border-radius:6px;background:rgba(8,119,255,.1);color:#dbeafe!important;cursor:pointer}.firewall-check input{width:16px!important;height:16px;margin:0;accent-color:var(--blue)}.error-box{display:none;margin:0 0 12px;padding:10px 12px;border:1px solid rgba(255,90,102,.55);border-radius:6px;background:rgba(255,90,102,.12);color:#ff9aa3}.error-box.show{display:block}.toast{position:fixed;right:22px;top:18px;z-index:30;max-width:min(460px,calc(100vw - 44px));padding:12px 14px;border:1px solid rgba(255,90,102,.55);border-radius:8px;background:#2a1116;color:#ffd7dc;box-shadow:0 12px 30px rgba(0,0,0,.35)}.count-button{padding:2px 8px;background:rgba(8,119,255,.14);color:#69adff;border:1px solid rgba(8,119,255,.35)}.tags{min-height:42px;border:1px solid var(--line);background:#101217;border-radius:6px;padding:5px;display:flex;gap:6px;flex-wrap:wrap}.tag{background:#e9eef8;color:#243040;border-radius:4px;padding:4px 8px}.tag button{background:transparent;color:#667085;padding:0 0 0 6px}.tag-input{min-width:120px;flex:1;border:0!important;background:transparent!important;padding:5px!important}.preview{background:#101217;border:1px solid var(--line);border-radius:6px;padding:10px;max-height:160px;overflow:auto;color:#d7dde8}.chart{height:260px;border:1px dashed #3c414d;border-radius:8px;background:linear-gradient(180deg,rgba(128,76,255,.18),transparent)}.rule-card .probe-pill{display:inline-flex;align-items:center;gap:6px;min-width:96px;padding:4px 9px;border-radius:999px;background:rgba(142,150,163,.14);color:#aeb5c0;white-space:nowrap}.probe-pill i{width:7px;height:7px;border-radius:50%;background:currentColor;box-shadow:0 0 0 0 currentColor;animation:probe-pulse 1.8s infinite}.probe-pill b{font-variant-numeric:tabular-nums}.probe-pill.good{background:rgba(29,219,120,.14);color:#58e69d}.probe-pill.warn{background:rgba(255,205,65,.15);color:#ffd262}.probe-pill.slow{background:rgba(255,159,26,.16);color:#ffae43}.probe-pill.bad{background:rgba(255,90,102,.16);color:#ff8791}.probe-pill.off{background:rgba(142,150,163,.12);color:#9aa2ae}.probe-pill.pending i{animation:none}@keyframes probe-pulse{0%,100%{box-shadow:0 0 0 0 currentColor}50%{box-shadow:0 0 0 4px transparent}}
 button,button.ghost{background:var(--button-bg);color:var(--button-text)}button.primary,button.danger{color:#fff}.login input{background:var(--surface);color:var(--text)}.side{background:var(--sidebar);border-color:var(--line-soft)}.nav button{color:var(--nav-text)}.top{border-color:var(--line-soft)}.table th,.table td{border-color:var(--line-soft)}.view-switch button{background:var(--panel)}.rule-card{background:var(--surface)}.rule-card .route{color:var(--text)}.rule-card .metrics{border-color:var(--line-soft)}.pill{background:var(--pill-bg);color:var(--pill-text)}.metric.upload{color:var(--upload)}.metric.download{color:var(--download)}.metric.total{color:var(--total)}.trace-output{background:var(--trace-bg);color:var(--trace-text)}.dialog-copy{color:var(--text)}.field label{color:var(--text)}.field input,.field select,.field textarea{background:var(--surface2);color:var(--text)}.firewall-check{color:var(--text)!important}.tags,.preview{background:var(--surface2);color:var(--text)}.toast{display:flex;align-items:center;gap:10px;border:1px solid var(--line);background:var(--panel2);color:var(--text);box-shadow:0 14px 36px rgba(0,0,0,.22);animation:toast-in .2s ease-out}.toast-icon{display:grid;place-items:center;flex:none;width:24px;height:24px;border-radius:50%;background:rgba(8,119,255,.14);color:#3996ff;font-weight:800}.toast.success .toast-icon{background:rgba(29,219,120,.14);color:var(--green)}.toast.error .toast-icon{background:rgba(255,90,102,.14);color:var(--danger)}.toast.success{border-color:rgba(29,160,98,.42)}.toast.error{border-color:rgba(226,63,77,.48)}@keyframes toast-in{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:none}}.theme-switch{display:inline-grid;grid-template-columns:repeat(3,1fr);gap:3px;padding:3px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}.theme-switch button{min-width:92px;background:transparent;color:var(--muted)}.theme-switch button.active{background:var(--blue);color:#fff}.config-transfer{margin-top:24px;padding-top:20px;border-top:1px solid var(--line-soft)}.config-transfer h3{margin:0 0 6px;font-size:16px}.config-actions{display:flex;gap:10px;margin-top:12px}.drop-zone{min-height:150px;border:2px dashed var(--line);border-radius:8px;background:var(--surface);display:grid;place-items:center;padding:22px;text-align:center;cursor:pointer;transition:border-color .16s,background .16s}.drop-zone:hover,.drop-zone.dragging{border-color:var(--blue);background:rgba(8,119,255,.08)}.drop-zone.ready{border-style:solid;border-color:var(--green)}.drop-zone strong{display:block;margin-bottom:6px;font-size:16px}.drop-zone small{color:var(--muted)}.import-summary{display:none;margin-top:14px;padding:13px;border:1px solid var(--line);border-radius:7px;background:var(--surface)}.import-summary.show{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.import-summary div{padding:8px}.import-summary b{display:block;margin-top:3px;font-size:18px}.import-note{grid-column:1/-1;color:var(--muted)}
-.update-section{margin-top:24px;padding:18px;border:1px solid var(--line-soft);border-radius:8px;background:var(--surface)}.update-section-head{display:flex;align-items:center;justify-content:space-between;gap:18px}.update-section h3{margin:0 0 5px;font-size:16px}.update-section p{margin:0}.update-version{font-variant-numeric:tabular-nums}.update-dialog{width:min(520px,92vw);overflow:hidden}.update-dialog h2{margin:0 0 8px}.update-dialog .dialog-copy{margin-bottom:16px}.update-progress{height:8px;overflow:hidden;border-radius:5px;background:var(--line-soft)}.update-progress span{display:block;width:38%;height:100%;border-radius:inherit;background:var(--blue);animation:update-progress 1.35s ease-in-out infinite}.update-progress.complete span{width:100%;animation:none;background:var(--green)}.update-progress.error span{width:100%;animation:none;background:var(--danger)}.update-stage{min-height:22px;margin:13px 0 4px;font-weight:700}.update-hint{display:block;color:var(--muted)}.update-dialog .dialog-actions{display:none}.update-dialog.error .dialog-actions{display:flex}@keyframes update-progress{0%{transform:translateX(-105%)}100%{transform:translateX(270%)}}@media(prefers-reduced-motion:reduce){.update-progress span{width:100%;animation:none}}
+.update-section{margin-top:24px;padding:18px;border:1px solid var(--line-soft);border-radius:8px;background:var(--surface)}.update-section-head{display:flex;align-items:center;justify-content:space-between;gap:18px}.update-section h3{margin:0 0 5px;font-size:16px}.update-section p{margin:0}.update-version{font-variant-numeric:tabular-nums}.version-upgrade{width:28px;height:28px;padding:0;border-radius:50%;background:var(--blue);color:#fff;font-size:18px;font-weight:800;line-height:1;box-shadow:0 0 0 3px rgba(8,119,255,.16)}.ver{display:flex;align-items:center;gap:8px}.top>.version-upgrade{display:none;margin-right:12px}.update-dialog{width:min(520px,92vw);overflow:hidden}.update-dialog h2{margin:0 0 8px}.update-progress-head{display:flex;align-items:center;justify-content:space-between;gap:12px}.update-progress-head .dialog-copy{margin:0 0 10px}.update-progress-head b{font-variant-numeric:tabular-nums;color:var(--blue)}.update-progress{height:10px;overflow:hidden;border-radius:5px;background:var(--line-soft)}.update-progress span{display:block;width:0;height:100%;border-radius:inherit;background:var(--blue);transition:width .35s ease}.update-progress.complete span{background:var(--green)}.update-progress.error span{background:var(--danger)}.update-stage{min-height:22px;margin:13px 0 4px;font-weight:700}.update-hint{display:block;color:var(--muted)}.update-dialog .dialog-actions{display:none}.update-dialog.error .dialog-actions{display:flex}@media(prefers-reduced-motion:reduce){.update-progress span{transition:none}}
+.protocol-badge{display:inline-flex;padding:2px 6px;border:1px solid var(--line);border-radius:5px;background:var(--surface2);color:var(--nav-active-text);font-size:11px;font-weight:800}.quality-probe{min-width:235px;padding:6px;border:1px solid var(--line);background:var(--surface2);color:var(--text);text-align:left}.quality-row{display:grid;grid-template-columns:40px repeat(3,minmax(62px,1fr));gap:7px;align-items:center;padding:3px 5px;font-size:11px;font-variant-numeric:tabular-nums}.quality-row+ .quality-row{border-top:1px solid var(--line-soft)}.quality-row b{color:var(--muted)}.quality-row.good b{color:var(--green)}.quality-row.warn b{color:var(--orange)}.quality-row.bad b{color:var(--danger)}.quality-row.off,.quality-row.pending{color:var(--muted)}
 .chart-svg{height:auto}
 .probe-button{justify-content:center;border:0;font:inherit}.probe-button:hover{filter:brightness(1.12)}.probe-button:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 .sort-head{display:inline-flex;align-items:center;gap:5px;padding:2px 0;border-radius:0;background:transparent!important;color:inherit!important;font-weight:inherit}.sort-head:hover,.sort-head.active{color:var(--nav-active-text)!important}.sort-arrow{display:inline-block;min-width:10px;color:var(--muted);font-size:11px}.sort-head.active .sort-arrow{color:currentColor}.sort-strip{display:none;align-items:center;gap:7px;margin:0 0 12px;padding:8px;border:1px solid var(--line-soft);border-radius:7px;background:var(--surface)}.sort-strip.grid-sort{display:flex}.sort-strip-label{margin:0 3px;color:var(--muted);font-size:12px}.sort-strip button{padding:6px 9px;background:transparent;color:var(--muted);border:1px solid transparent}.sort-strip button.active{background:var(--nav-active-bg);color:var(--nav-active-text);border-color:var(--line)}
@@ -2421,15 +2444,15 @@ button,button.ghost{background:var(--button-bg);color:var(--button-text)}button.
 @media(min-width:761px){.page-with-fabs{padding-bottom:0}.page-with-fabs>.fab-stack{position:static;flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:flex-end;margin-bottom:14px}.table th,.table td{text-align:center;vertical-align:middle}.table td.actions{justify-content:center}.table td[data-label="策略"] .policy-summary{width:100%;min-width:0;display:grid;justify-items:center;gap:2px;text-align:center}.table td[data-label="策略"] .policy-summary-row{display:block;width:100%;text-align:center}.table td[data-label="策略"] .policy-summary-row span:first-child{display:none}.table td[data-label="策略"] .policy-summary-row b{display:block;white-space:nowrap}.table td[data-label="策略"] .quota-progress{width:min(110px,100%);margin:5px auto}}
 @media(max-width:1100px) and (min-width:761px){.cards{grid-template-columns:repeat(2,minmax(160px,1fr))}}
 @media(max-width:760px){
-body{font-size:14px;overflow-x:hidden}.app{display:block;min-height:100dvh}.side{position:fixed;z-index:8;inset:auto 0 0 0;width:auto;height:calc(66px + env(safe-area-inset-bottom));padding:0 8px env(safe-area-inset-bottom);border:0;border-top:1px solid var(--line-soft);background:var(--tab-glass);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}.brand,.ver,.foot{display:none}.nav{height:66px;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));align-items:stretch}.nav button{min-width:0;width:auto;height:66px;margin:0;padding:7px 2px 6px;border-radius:0;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:3px;text-align:center;color:var(--muted);font-size:11px;line-height:1.15;background:transparent}.nav button:hover{background:transparent}.nav button.active{background:transparent;color:#187ee8;box-shadow:none}.nav-icon{display:block;font-size:21px;line-height:22px;font-weight:500}.main{margin:0;min-width:0}.top{position:sticky;z-index:4;top:0;height:50px;padding:0 14px;justify-content:space-between;background:var(--glass);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}.mobile-brand{display:block;max-width:70%}.user{font-size:12px;color:var(--muted)}.content{padding:12px 12px calc(84px + env(safe-area-inset-bottom))}.page-with-fabs{min-height:calc(100dvh - 146px);padding-bottom:310px}.page-with-fabs>.panel{margin-top:0;padding:0;border:0;background:transparent}.cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.card{min-height:116px;padding:13px}.card h3{margin-bottom:10px;font-size:12px}.big{font-size:19px;overflow-wrap:anywhere}.bar{margin-top:11px}.panel{margin-top:12px;padding:12px;border-radius:8px}.panel h2{font-size:18px;margin-bottom:12px}.toolbar{align-items:stretch;flex-wrap:wrap;gap:8px;margin-bottom:12px}.toolbar h2{width:100%;margin:0!important}.toolbar button{min-height:42px;flex:1;padding:9px 8px}.grid{grid-template-columns:1fr;gap:0}.field>.actions{display:grid;grid-template-columns:1fr auto;align-items:stretch}.field>.actions button{min-height:44px}.rule-grid{grid-template-columns:1fr;gap:12px}.rule-card{padding:15px;border-color:var(--item-border);background:var(--item-bg);box-shadow:0 8px 22px rgba(0,0,0,.2)}.rule-card .actions{display:grid;grid-template-columns:1fr 1fr;gap:10px}.rule-card .actions button{min-height:40px}.chart-svg{height:230px}.chart-label{font-size:20px}.chart-axis-title{font-size:21px}.rule-table-wrap{border:0;overflow:visible}.table,.table tbody,.table tr,.table td{display:block;width:100%}.table thead{display:none}.table tbody{display:grid;gap:12px}.table tr{padding:14px;border:1px solid var(--item-border);border-radius:8px;background:var(--item-bg);box-shadow:0 8px 22px rgba(0,0,0,.2)}.table td{min-height:35px;padding:7px 0;border:0;display:grid;grid-template-columns:minmax(88px,36%) minmax(0,1fr);gap:12px;align-items:center;text-align:right;font-weight:600;overflow-wrap:anywhere}.table td:before{content:attr(data-label);color:var(--muted);font-size:12px;font-weight:500;text-align:left}.table td.actions{display:flex;justify-content:flex-end;flex-wrap:wrap;padding-top:12px;border-top:1px solid var(--line-soft);margin-top:6px}.table td.actions:before{margin-right:auto}.table td.actions button{min-height:40px}.table td[colspan]{display:block;text-align:center;color:var(--muted)}.table td[colspan]:before{display:none}.desktop-rate-cell,.desktop-rate-card{display:none!important}.mobile-rate-cell{display:grid!important}.mobile-rate-card{display:block!important}.probe-pill{margin-left:auto}.fab-stack{right:14px;bottom:calc(80px + env(safe-area-inset-bottom));gap:9px}.fab{min-width:104px;height:44px;border-radius:22px;padding:0 13px}.dialog{width:calc(100vw - 24px);max-width:none;max-height:calc(100dvh - 28px);padding:16px;border-radius:9px;overscroll-behavior:contain}.dialog.trace-dialog,.dialog.rules-dialog{width:calc(100vw - 16px)}.dialog h2{font-size:20px;margin-top:0}.dialog-actions{position:sticky;bottom:-16px;margin:16px -16px -16px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));display:flex;justify-content:flex-end;gap:9px;background:var(--panel2);border-top:1px solid var(--line)}.dialog-actions button{min-width:92px;min-height:42px}.trace-output{max-height:58dvh;padding:10px;font-size:11px}.field input,.field select,.field textarea{font-size:16px;min-height:44px}.field textarea{min-height:88px}.firewall-check{min-height:46px}.toast{left:12px;right:12px;top:auto;bottom:calc(78px + env(safe-area-inset-bottom));max-width:none}.theme-switch{display:grid;width:100%}.theme-switch button{min-width:0}.config-actions{display:grid;grid-template-columns:1fr 1fr}.drop-zone{min-height:136px}.import-summary.show{grid-template-columns:1fr}.import-note{grid-column:auto}.login{min-height:100dvh;height:auto;padding:18px}.login form{width:100%;max-width:360px;padding:22px}.pill{max-width:100%;overflow-wrap:anywhere}.content>.panel:first-child{margin-top:0}
-.chart-pair{grid-template-columns:1fr;gap:0}.chart-panel-head{display:block}.bandwidth-live{justify-content:flex-start;margin:-4px 0 8px}.bandwidth-interface{text-align:left}.chart-legend{justify-content:flex-start}
+body{font-size:14px;overflow-x:hidden}.app{display:block;min-height:100dvh}.side{position:fixed;z-index:8;inset:auto 0 0 0;width:auto;height:calc(66px + env(safe-area-inset-bottom));padding:0 8px env(safe-area-inset-bottom);border:0;border-top:1px solid var(--line-soft);background:var(--tab-glass);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}.brand,.ver,.foot{display:none}.nav{height:66px;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));align-items:stretch}.nav button{min-width:0;width:auto;height:66px;margin:0;padding:7px 2px 6px;border-radius:0;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:3px;text-align:center;color:var(--muted);font-size:11px;line-height:1.15;background:transparent}.nav button:hover{background:transparent}.nav button.active{background:transparent;color:#187ee8;box-shadow:none}.nav-icon{display:block;font-size:21px;line-height:22px;font-weight:500}.main{margin:0;min-width:0}.top{position:sticky;z-index:4;top:0;height:50px;padding:0 14px;justify-content:space-between;background:var(--glass);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}.mobile-brand{display:block;max-width:70%}.user{font-size:12px;color:var(--muted)}.content{padding:12px 12px calc(84px + env(safe-area-inset-bottom))}.page-with-fabs{min-height:calc(100dvh - 146px);padding-bottom:310px}.page-with-fabs>.panel{margin-top:0;padding:0;border:0;background:transparent}.cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.card{min-height:116px;padding:13px}.card h3{margin-bottom:10px;font-size:12px}.big{font-size:19px;overflow-wrap:anywhere}.bar{margin-top:11px}.panel{margin-top:12px;padding:12px;border-radius:8px}.panel h2{font-size:18px;margin-bottom:12px}.toolbar{align-items:stretch;flex-wrap:wrap;gap:8px;margin-bottom:12px}.toolbar h2{width:100%;margin:0!important}.toolbar button{min-height:42px;flex:1;padding:9px 8px}.grid{grid-template-columns:1fr;gap:0}.field>.actions{display:grid;grid-template-columns:1fr auto;align-items:stretch}.field>.actions button{min-height:44px}.rule-grid{grid-template-columns:1fr;gap:12px}.rule-card{padding:15px;border-color:var(--item-border);background:var(--item-bg);box-shadow:0 8px 22px rgba(0,0,0,.2)}.rule-card .actions{display:grid;grid-template-columns:1fr 1fr;gap:10px}.rule-card .actions button{min-height:40px}.chart-svg{height:230px}.chart-label{font-size:20px}.chart-axis-title{font-size:21px}.rule-table-wrap{border:0;overflow:visible}.table,.table tbody,.table tr,.table td{display:block;width:100%}.table thead{display:none}.table tbody{display:grid;gap:12px}.table tr{padding:14px;border:1px solid var(--item-border);border-radius:8px;background:var(--item-bg);box-shadow:0 8px 22px rgba(0,0,0,.2)}.table td{min-height:35px;padding:7px 0;border:0;display:grid;grid-template-columns:minmax(88px,36%) minmax(0,1fr);gap:12px;align-items:center;text-align:right;font-weight:600;overflow-wrap:anywhere}.table td:before{content:attr(data-label);color:var(--muted);font-size:12px;font-weight:500;text-align:left}.table td.actions{display:flex;justify-content:flex-end;flex-wrap:wrap;padding-top:12px;border-top:1px solid var(--line-soft);margin-top:6px}.table td.actions:before{margin-right:auto}.table td.actions button{min-height:40px}.table td[colspan]{display:block;text-align:center;color:var(--muted)}.table td[colspan]:before{display:none}.probe-pill{margin-left:auto}.fab-stack{right:14px;bottom:calc(80px + env(safe-area-inset-bottom));gap:9px}.fab{min-width:104px;height:44px;border-radius:22px;padding:0 13px}.dialog{width:calc(100vw - 24px);max-width:none;max-height:calc(100dvh - 28px);padding:16px;border-radius:9px;overscroll-behavior:contain}.dialog.trace-dialog,.dialog.rules-dialog{width:calc(100vw - 16px)}.dialog h2{font-size:20px;margin-top:0}.dialog-actions{position:sticky;bottom:-16px;margin:16px -16px -16px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));display:flex;justify-content:flex-end;gap:9px;background:var(--panel2);border-top:1px solid var(--line)}.dialog-actions button{min-width:92px;min-height:42px}.trace-output{max-height:58dvh;padding:10px;font-size:11px}.field input,.field select,.field textarea{font-size:16px;min-height:44px}.field textarea{min-height:88px}.firewall-check{min-height:46px}.toast{left:12px;right:12px;top:auto;bottom:calc(78px + env(safe-area-inset-bottom));max-width:none}.theme-switch{display:grid;width:100%}.theme-switch button{min-width:0}.config-actions{display:grid;grid-template-columns:1fr 1fr}.drop-zone{min-height:136px}.import-summary.show{grid-template-columns:1fr}.import-note{grid-column:auto}.login{min-height:100dvh;height:auto;padding:18px}.login form{width:100%;max-width:360px;padding:22px}.pill{max-width:100%;overflow-wrap:anywhere}.content>.panel:first-child{margin-top:0}
+.chart-pair{grid-template-columns:1fr;gap:0}.chart-panel-head{display:block}
 .sort-strip,.sort-strip.grid-sort{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.sort-strip-label{grid-column:1/-1}.sort-strip button{min-height:36px}
 .chart-svg{height:auto}.chart-label{font-size:11px}.chart-axis-title{font-size:12px}
 .update-section{padding:14px}.update-section-head{display:grid;grid-template-columns:1fr;gap:14px}.update-section-head button{width:100%;min-height:44px}.update-dialog{width:calc(100vw - 24px)}.update-dialog .dialog-actions{position:static;margin:18px 0 0;padding:0;border:0;background:transparent}.update-dialog .dialog-actions button{width:100%}
 .policy-section{padding:13px;margin-top:14px}.policy-summary{min-width:0}.policy-summary-row{gap:8px}.policy-toggle{min-height:46px}.rule-card .policy-badge{margin-top:4px}
 .rule-groups{gap:12px}.rule-group-toggle{min-height:58px;padding:9px 12px}.rule-group-title{display:grid;gap:1px}.rule-group-title strong{font-size:14px}.rule-group-ip{font-size:12px}.rule-group-count{font-size:11px}.rule-group .rule-grid{padding:12px}.rule-group .table tbody{padding:12px}.rule-group .table tr{box-shadow:none}
 }
-@media(max-width:760px){.top{z-index:9}.user-menu summary{font-size:12px;color:var(--muted)}.user-menu-popover{position:fixed;top:47px;right:10px;width:min(210px,calc(100vw - 20px))}}
+@media(max-width:760px){.top{z-index:9}.user-menu summary{font-size:12px;color:var(--muted)}.user-menu-popover{position:fixed;top:47px;right:10px;width:min(210px,calc(100vw - 20px))}.side .version-upgrade{display:none}.top>.version-upgrade{display:block}.quality-probe{width:100%;min-width:0}.quality-row{grid-template-columns:38px repeat(3,minmax(0,1fr));gap:4px;font-size:10px}.quality-row span{white-space:nowrap}.update-section-head{align-items:stretch;flex-direction:column}.update-section-head button{width:100%}.policy-toggle{align-items:flex-start}.grid{grid-template-columns:1fr!important}}
 </style></head><body><div id="root"></div><script>
 const appRoot=document.getElementById('root');
 const authToken=()=>localStorage.getItem('nft_manager_token')||'';
@@ -2437,7 +2460,7 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 window.addEventListener('error',e=>{if(appRoot&&!appRoot.innerHTML)appRoot.innerHTML=`<div class=login><form><h2>nft-manager</h2><p class=muted>前端加载失败</p><p>${e.message}</p><button type=button onclick="location.reload()" class=primary style="width:100%">刷新</button></form></div>`});
 function savedSort(storageKey,allowed){try{let value=JSON.parse(localStorage.getItem(storageKey)||'{}');if(allowed.includes(value.key)&&['asc','desc'].includes(value.direction))return value}catch(e){}return {key:'',direction:''}}
 function savedStringSet(storageKey){try{let value=JSON.parse(localStorage.getItem(storageKey)||'[]');if(Array.isArray(value))return new Set(value.filter(item=>typeof item==='string'))}catch(e){}return new Set()}
-let savedView=localStorage.getItem('nft_manager_view')||'dash';if(!['dash','rules','targets','firewall','settings'].includes(savedView))savedView='dash';let savedTheme=localStorage.getItem('nft_manager_theme')||'system';if(!['light','dark','system'].includes(savedTheme))savedTheme='system';let savedRuleSort=savedSort('nft_manager_rule_sort',['upload','download','total','connectivity']),savedTargetSort=savedSort('nft_manager_target_sort',['upload','download','total','latency']);document.documentElement.dataset.theme=savedTheme;let state={view:savedView,data:null,edit:null,importConfig:null,ruleView:localStorage.getItem('nft_manager_rule_view')||'flat',theme:savedTheme,targetLatency:{},ruleConnectivity:{},ruleRates:{},ruleSort:savedRuleSort,targetSort:savedTargetSort,collapsedRuleGroups:savedStringSet('nft_manager_collapsed_rule_groups'),autoProbeView:'',publicTitle:'nft-manager',dashboardPollBusy:false,dashboardPollSeconds:0,dashboardPollTimer:null,bandwidthLiveBusy:false,bandwidthLiveTimer:null,ruleRateBusy:false,ruleRateTimer:null,updateMonitor:false,updateTimer:null};
+ let savedView=localStorage.getItem('nft_manager_view')||'dash';if(!['dash','rules','targets','firewall','settings'].includes(savedView))savedView='dash';let savedTheme=localStorage.getItem('nft_manager_theme')||'system';if(!['light','dark','system'].includes(savedTheme))savedTheme='system';let savedRuleSort=savedSort('nft_manager_rule_sort',['upload','download','total','connectivity']),savedTargetSort=savedSort('nft_manager_target_sort',['upload','download','total','latency']);document.documentElement.dataset.theme=savedTheme;let state={view:savedView,data:null,edit:null,importConfig:null,ruleView:localStorage.getItem('nft_manager_rule_view')||'flat',theme:savedTheme,targetLatency:{},ruleConnectivity:{},ruleSort:savedRuleSort,targetSort:savedTargetSort,collapsedRuleGroups:savedStringSet('nft_manager_collapsed_rule_groups'),autoProbeView:'',publicTitle:'nft-manager',dashboardPollBusy:false,dashboardPollSeconds:0,dashboardPollTimer:null,updateMonitor:false,updateTimer:null,updateAvailable:false,updateInfo:null};
 const api=(p,o={})=>{let {timeout=12000,...request}=o,headers={'Content-Type':'application/json',...(request.headers||{})};let token=authToken();if(token)headers.Authorization='Bearer '+token;let ctl=new AbortController();let timer=setTimeout(()=>ctl.abort(),timeout);return fetch(p,{credentials:'same-origin',...request,headers,signal:ctl.signal}).then(async r=>{let j=await r.json().catch(()=>({}));if(!r.ok){let e=new Error(j.error||'请求失败');e.status=r.status;throw e}return j}).catch(e=>{if(e.name==='AbortError')throw new Error('请求超时，请检查 Web 服务或 nftables 状态');throw e}).finally(()=>clearTimeout(timer))};
 const fmt=b=>b>1073741824?(b/1073741824).toFixed(2)+' GB':b>1048576?(b/1048576).toFixed(2)+' MB':b>1024?(b/1024).toFixed(1)+' KB':b+' B';
 const msg=e=>e?.message||String(e||'操作失败');
@@ -2445,41 +2468,31 @@ function toast(text,type='info'){document.querySelectorAll('.toast').forEach(x=>
 function modalErrorBox(scope){return scope?.querySelector?.('.error-box')||null}
 function setModalError(text,scope){let box=modalErrorBox(scope);if(box){box.textContent=text;box.classList.add('show')}else toast(text,'error')}
 function clearModalError(scope){let box=modalErrorBox(scope);if(box){box.textContent='';box.classList.remove('show')}}
-function expireSession(){localStorage.removeItem('nft_manager_token');state.data=null;if(state.dashboardPollTimer)clearInterval(state.dashboardPollTimer);if(state.bandwidthLiveTimer)clearInterval(state.bandwidthLiveTimer);if(state.ruleRateTimer)clearInterval(state.ruleRateTimer);if(state.updateTimer)clearTimeout(state.updateTimer);state.dashboardPollTimer=null;state.bandwidthLiveTimer=null;state.ruleRateTimer=null;state.updateTimer=null;state.updateMonitor=false;login()}
+function expireSession(){localStorage.removeItem('nft_manager_token');state.data=null;if(state.dashboardPollTimer)clearInterval(state.dashboardPollTimer);if(state.updateTimer)clearTimeout(state.updateTimer);state.dashboardPollTimer=null;state.updateTimer=null;state.updateMonitor=false;login()}
 async function runAction(btn,fn){let old=btn?.textContent,scope=btn?.closest?.('.modal');if(btn){btn.disabled=true;btn.textContent='处理中...'}clearModalError(scope);try{await fn()}catch(e){if(e.status===401)expireSession();else setModalError(msg(e),scope)}finally{if(btn){btn.disabled=false;btn.textContent=old}}}
 function loading(){appRoot.innerHTML=`<div class=login><form><h2>${esc(state.publicTitle)}</h2><p class=muted>正在加载...</p></form></div>`}
 function login(){appRoot.innerHTML=`<div class=login><form onsubmit="doLogin(event)"><h2>${esc(state.publicTitle)}</h2><p class=muted>请输入管理员账号和密码</p><input name=u autocomplete=username placeholder=账号 autofocus><input name=p type=password autocomplete=current-password placeholder=密码><button class=primary style="width:100%">登录</button></form></div>`}
 async function doLogin(e){e.preventDefault();let btn=e.submitter;let old=btn.textContent;btn.disabled=true;btn.textContent='登录中...';try{let res=await api('/api/login',{method:'POST',body:JSON.stringify({username:e.target.u.value,password:e.target.p.value})});if(res.token)localStorage.setItem('nft_manager_token',res.token);loading();load()}catch(err){toast(msg(err),'error')}finally{btn.disabled=false;btn.textContent=old}}
-async function load(){try{state.data=await api('/api/state');document.title=state.data.settings?.panelTitle||'nft-manager';syncDashboardPoll();render();syncBandwidthLive();syncRuleRates();autoProbeCurrentView();resumeOnlineUpdate()}catch(e){if(e.status===401)expireSession();else appRoot.innerHTML=`<div class=login><form><h2>nft-manager</h2><p class=muted>加载失败</p><p>${msg(e)}</p><button type=button onclick="location.reload()" class=primary style="width:100%">刷新</button></form></div>`}}
-function nav(v){if(state.view!==v)state.autoProbeView='';state.view=v;localStorage.setItem('nft_manager_view',v);render();syncBandwidthLive();syncRuleRates();autoProbeCurrentView();if(v==='dash')pollDashboard()}
-function shell(content){let n=[['dash','仪表板','⌂'],['rules','转发管理','⇄'],['targets','主机管理','▣'],['firewall','防火墙','◫'],['settings','设置','⚙']].map(x=>`<button class="${state.view==x[0]?'active':''}" onclick="nav('${x[0]}')"><span class=nav-icon aria-hidden=true>${x[2]}</span><span>${x[1]}</span></button>`).join(''),title=esc(state.data.settings?.panelTitle||'nft-manager'),username=esc(state.data.username||'admin');appRoot.innerHTML=`<div class=app><aside class=side><div class=brand>${title}</div><div class=ver>v__WEB_PANEL_VERSION__</div><div class=nav>${n}</div><div class=foot>Powered by nft-manager</div></aside><main class=main><div class=top><span class=mobile-brand>${title}</span><details class=user-menu><summary>${username} ▾</summary><div class=user-menu-popover><button type=button onclick="openAccount()"><span aria-hidden=true>✎</span>修改用户名和密码</button><button type=button class=logout onclick="logout()"><span aria-hidden=true>↪</span>退出登录</button></div></details></div><div class=content>${content}</div></main></div>`}
+async function load(){try{state.data=await api('/api/state');document.title=state.data.settings?.panelTitle||'nft-manager';syncDashboardPoll();render();autoProbeCurrentView();resumeOnlineUpdate();checkUpdateBadge()}catch(e){if(e.status===401)expireSession();else appRoot.innerHTML=`<div class=login><form><h2>nft-manager</h2><p class=muted>加载失败</p><p>${msg(e)}</p><button type=button onclick="location.reload()" class=primary style="width:100%">刷新</button></form></div>`}}
+function nav(v){if(state.view!==v)state.autoProbeView='';state.view=v;localStorage.setItem('nft_manager_view',v);render();autoProbeCurrentView();if(v==='dash')pollDashboard()}
+function shell(content){let n=[['dash','仪表板','⌂'],['rules','转发管理','⇄'],['targets','主机管理','▣'],['firewall','防火墙','◫'],['settings','设置','⚙']].map(x=>`<button class="${state.view==x[0]?'active':''}" onclick="nav('${x[0]}')"><span class=nav-icon aria-hidden=true>${x[2]}</span><span>${x[1]}</span></button>`).join(''),title=esc(state.data.settings?.panelTitle||'nft-manager'),username=esc(state.data.username||'admin'),upgrade=state.updateAvailable?`<button class=version-upgrade onclick="startAvailableUpdate(this)" title="立即升级到 v${esc(state.updateInfo?.remoteVersion||'新版')}" aria-label="发现新版本，立即升级">↥</button>`:'';appRoot.innerHTML=`<div class=app><aside class=side><div class=brand>${title}</div><div class=ver><span>v__WEB_PANEL_VERSION__</span>${upgrade}</div><div class=nav>${n}</div><div class=foot>Powered by nft-manager</div></aside><main class=main><div class=top><span class=mobile-brand>${title}</span>${upgrade}<details class=user-menu><summary>${username} ▾</summary><div class=user-menu-popover><button type=button onclick="openAccount()"><span aria-hidden=true>✎</span>修改用户名和密码</button><button type=button class=logout onclick="logout()"><span aria-hidden=true>↪</span>退出登录</button></div></details></div><div class=content>${content}</div></main></div>`}
 function hourText(stamp){return String(new Date(stamp*1000).getHours()).padStart(2,'0')+':00'}
 function chartDateTime(stamp,hourOnly=false){let d=new Date(Number(stamp)*1000),pad=n=>String(n).padStart(2,'0');return `${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${hourOnly?'00':pad(d.getMinutes())}${hourOnly?'':':'+pad(d.getSeconds())}`}
 function chartWrap(svg){return `<div class=chart-wrap>${svg}<div class=chart-tooltip role=status></div></div>`}
 function trafficChart(){let mobile=window.matchMedia('(max-width:760px)').matches,w=mobile?390:700,ht=mobile?250:320,left=72,right=mobile?10:18,top=24,bottom=mobile?42:44,pw=w-left-right,ph=ht-top-bottom,max=Math.max(1,...(state.data.history||[]).map(x=>x.bytes)),h=state.data.history||[],den=Math.max(1,h.length-1),x=i=>left+i*pw/den,y=b=>top+(1-b/max)*ph,pts=h.map((item,i)=>`${x(i)},${y(item.bytes)}`),area=pts.length?`${left},${top+ph} ${pts.join(' ')} ${x(h.length-1)},${top+ph}`:'',yGrid=[0,1,2,3,4].map(i=>{let yy=top+i*ph/4,value=max*(4-i)/4;return `<line class=chart-grid x1="${left}" y1="${yy}" x2="${w-right}" y2="${yy}"/><text class=chart-label text-anchor=end x="${left-7}" y="${yy+4}">${fmt(value)}</text>`}).join(''),xGrid=h.map((item,i)=>i%3===0?`<line class=chart-grid x1="${x(i)}" y1="${top}" x2="${x(i)}" y2="${top+ph}"/><text class=chart-label text-anchor=middle x="${x(i)}" y="${top+ph+15}">${hourText(item.hour)}</text>`:'').join(''),svg=`<svg class=chart-svg viewBox="0 0 ${w} ${ht}" data-left="${left}" data-width="${pw}" data-top="${top}" data-height="${ph}" data-max="${max}" onpointermove="chartHover(event,'traffic')" onpointerleave="hideChartTooltip(event)" role="img" aria-label="最近24小时流量折线图"><g>${yGrid}${xGrid}</g><line class=chart-axis x1="${left}" y1="${top}" x2="${left}" y2="${top+ph}"/><line class=chart-axis x1="${left}" y1="${top+ph}" x2="${w-right}" y2="${top+ph}"/>${area?`<polygon class=chart-fill points="${area}"/><polyline class=chart-line points="${pts.join(' ')}"/>`:''}<line class=chart-hover-guide y1="${top}" y2="${top+ph}"/><circle class="chart-hover-dot traffic" r=5/><text class=chart-axis-title x="${left}" y="13">流量</text><text class=chart-axis-title text-anchor=middle x="${left+pw/2}" y="${ht-3}">时间（小时）</text></svg>`;return chartWrap(svg)}
-function fmtBandwidth(value){let n=Number(value||0);return n>=1000?(n/1000).toFixed(n>=10000?1:2)+' Gbps':n.toFixed(n>=100?0:n>=10?1:2)+' Mbps'}
-function bandwidthTime(stamp){let d=new Date(stamp*1000);return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')}
-function bandwidthHour(stamp){return String(new Date(stamp*1000).getHours()).padStart(2,'0')}
-function niceBandwidthMax(value){if(!Number.isFinite(value)||value<=0)return 1;let power=10**Math.floor(Math.log10(value)),scaled=value/power,factor=scaled<=1?1:scaled<=2?2:scaled<=5?5:10;return factor*power}
-function bandwidthChart(){
- let b=state.data.bandwidth||{},end=Math.max(1,Number(b.sampledAt||Math.floor(Date.now()/1000))),start=end-24*60*60,h=[...(b.history||[])].filter(item=>Number(item.timestamp)>=start&&Number(item.timestamp)<=end).sort((a,c)=>Number(a.timestamp)-Number(c.timestamp)),mobile=window.matchMedia('(max-width:760px)').matches,w=mobile?390:700,ht=mobile?250:320,left=72,right=mobile?10:18,top=24,bottom=mobile?42:44,pw=w-left-right,ph=ht-top-bottom,max=niceBandwidthMax(Math.max(0,...h.flatMap(item=>[Number(item.downloadMbps||0),Number(item.uploadMbps||0)]))),x=stamp=>left+Math.max(0,Math.min(1,(Number(stamp)-start)/(end-start)))*pw,y=value=>top+(1-Number(value||0)/max)*ph;
- let seriesFor=key=>{let segments=[],current=[];h.forEach((item,index)=>{if(index&&Number(item.timestamp)-Number(h[index-1].timestamp)>120&&current.length){segments.push(current);current=[]}current.push([x(item.timestamp),y(item[key])])});if(current.length)segments.push(current);return segments},seriesMarkup=(segments,className,color)=>segments.map(points=>points.length>1?`<polyline class="chart-line ${className}" points="${points.map(point=>point.join(',')).join(' ')}"/>`:`<circle cx="${points[0][0]}" cy="${points[0][1]}" r="2.5" fill="var(${color})"/>`).join(''),download=seriesMarkup(seriesFor('downloadMbps'),'bandwidth-download','--bandwidth-download'),upload=seriesMarkup(seriesFor('uploadMbps'),'bandwidth-upload','--bandwidth-upload');
- let yGrid=[0,1,2,3,4].map(i=>{let yy=top+i*ph/4,value=max*(4-i)/4;return `<line class=chart-grid x1="${left}" y1="${yy}" x2="${w-right}" y2="${yy}"/><text class=chart-label text-anchor=end x="${left-7}" y="${yy+4}">${fmtBandwidth(value)}</text>`}).join(''),ticks=[],firstHour=Math.ceil(start/3600)*3600;for(let stamp=firstHour;stamp<=end;stamp+=3600)ticks.push(stamp);let labelEvery=mobile?4:1,xGrid=ticks.map((stamp,index)=>`<line class=chart-grid x1="${x(stamp)}" y1="${top}" x2="${x(stamp)}" y2="${top+ph}"/>${index%labelEvery===0?`<text class=chart-label text-anchor=middle x="${x(stamp)}" y="${top+ph+15}">${bandwidthHour(stamp)}</text>`:''}`).join(''),svg=`<svg class=chart-svg viewBox="0 0 ${w} ${ht}" data-left="${left}" data-width="${pw}" data-top="${top}" data-height="${ph}" data-max="${max}" data-start="${start}" data-end="${end}" onpointermove="chartHover(event,'bandwidth')" onpointerleave="hideChartTooltip(event)" role="img" aria-label="过去24小时上传下载带宽折线图，每格一小时"><g>${yGrid}${xGrid}</g><line class=chart-axis x1="${left}" y1="${top}" x2="${left}" y2="${top+ph}"/><line class=chart-axis x1="${left}" y1="${top+ph}" x2="${w-right}" y2="${top+ph}"/>${download}${upload}<line class=chart-hover-guide y1="${top}" y2="${top+ph}"/><circle class="chart-hover-dot download" r=5/><circle class="chart-hover-dot upload" r=5/><text class=chart-axis-title x="${left}" y="13">带宽</text><text class=chart-axis-title text-anchor=middle x="${left+pw/2}" y="${ht-3}">时间（过去24小时，每格1小时）</text></svg>`;return chartWrap(svg)
-}
 function hideChartTooltip(event){let svg=event.currentTarget,wrap=svg.closest('.chart-wrap');svg.querySelectorAll('.chart-hover-guide,.chart-hover-dot').forEach(node=>node.style.display='none');wrap?.querySelector('.chart-tooltip')?.classList.remove('show')}
 function chartHover(event,type){
- let svg=event.currentTarget,wrap=svg.closest('.chart-wrap'),tip=wrap?.querySelector('.chart-tooltip'),history=type==='traffic'?(state.data?.history||[]):[...(state.data?.bandwidth?.history||[])].sort((a,b)=>Number(a.timestamp)-Number(b.timestamp));if(!tip||!history.length)return;
+ let svg=event.currentTarget,wrap=svg.closest('.chart-wrap'),tip=wrap?.querySelector('.chart-tooltip'),history=state.data?.history||[];if(!tip||!history.length)return;
  let rect=svg.getBoundingClientRect(),box=wrap.getBoundingClientRect(),view=svg.viewBox.baseVal,left=Number(svg.dataset.left),width=Number(svg.dataset.width),top=Number(svg.dataset.top),height=Number(svg.dataset.height),max=Math.max(Number(svg.dataset.max),1),pointerX=(event.clientX-rect.left)*view.width/rect.width;if(pointerX<left-8||pointerX>left+width+8){hideChartTooltip(event);return}
- let index,item,vx;if(type==='bandwidth'){let start=Number(svg.dataset.start),end=Number(svg.dataset.end),pointerStamp=start+Math.max(0,Math.min(1,(pointerX-left)/width))*(end-start),low=0,high=history.length-1;while(low<high){let mid=Math.floor((low+high)/2);if(Number(history[mid].timestamp)<pointerStamp)low=mid+1;else high=mid}index=low;if(index>0&&Math.abs(Number(history[index-1].timestamp)-pointerStamp)<=Math.abs(Number(history[index].timestamp)-pointerStamp))index--;item=history[index];if(Math.abs(Number(item.timestamp)-pointerStamp)>300){hideChartTooltip(event);return}vx=left+Math.max(0,Math.min(1,(Number(item.timestamp)-start)/(end-start)))*width}else{index=history.length===1?0:Math.round((pointerX-left)/width*(history.length-1));index=Math.max(0,Math.min(history.length-1,index));item=history[index];vx=history.length===1?left:left+index*width/(history.length-1)}
- let toY=value=>top+(1-Number(value||0)/max)*height,guide=svg.querySelector('.chart-hover-guide');guide.setAttribute('x1',vx);guide.setAttribute('x2',vx);guide.style.display='block';if(type==='traffic'){let dot=svg.querySelector('.chart-hover-dot.traffic');dot.setAttribute('cx',vx);dot.setAttribute('cy',toY(item.bytes));dot.style.display='block';tip.innerHTML=`<div class=chart-tooltip-time>${chartDateTime(item.hour,true)}</div><div class="chart-tooltip-row traffic"><span>流量</span><b>${fmt(item.bytes)}</b></div>`}else{let down=svg.querySelector('.chart-hover-dot.download'),up=svg.querySelector('.chart-hover-dot.upload');down.setAttribute('cx',vx);down.setAttribute('cy',toY(item.downloadMbps));up.setAttribute('cx',vx);up.setAttribute('cy',toY(item.uploadMbps));down.style.display=up.style.display='block';tip.innerHTML=`<div class=chart-tooltip-time>${chartDateTime(item.timestamp)}</div><div class="chart-tooltip-row download"><span>下载</span><b>${fmtBandwidth(item.downloadMbps)}</b></div><div class="chart-tooltip-row upload"><span>上传</span><b>${fmtBandwidth(item.uploadMbps)}</b></div>`}tip.classList.add('show');let pointX=vx/view.width*rect.width+(rect.left-box.left),pointY=event.clientY-box.top,tipWidth=tip.offsetWidth,tipHeight=tip.offsetHeight,x=pointX+12;if(x+tipWidth>wrap.clientWidth-4)x=pointX-tipWidth-12;let y=pointY+12;if(y+tipHeight>wrap.clientHeight-4)y=pointY-tipHeight-12;tip.style.left=`${Math.max(4,x)}px`;tip.style.top=`${Math.max(4,y)}px`
+ let index=history.length===1?0:Math.round((pointerX-left)/width*(history.length-1));index=Math.max(0,Math.min(history.length-1,index));let item=history[index],vx=history.length===1?left:left+index*width/(history.length-1),toY=value=>top+(1-Number(value||0)/max)*height,guide=svg.querySelector('.chart-hover-guide');guide.setAttribute('x1',vx);guide.setAttribute('x2',vx);guide.style.display='block';let dot=svg.querySelector('.chart-hover-dot.traffic');dot.setAttribute('cx',vx);dot.setAttribute('cy',toY(item.bytes));dot.style.display='block';tip.innerHTML=`<div class=chart-tooltip-time>${chartDateTime(item.hour,true)}</div><div class="chart-tooltip-row traffic"><span>流量</span><b>${fmt(item.bytes)}</b></div>`;tip.classList.add('show');let pointX=vx/view.width*rect.width+(rect.left-box.left),pointY=event.clientY-box.top,tipWidth=tip.offsetWidth,tipHeight=tip.offsetHeight,x=pointX+12;if(x+tipWidth>wrap.clientWidth-4)x=pointX-tipWidth-12;let y=pointY+12;if(y+tipHeight>wrap.clientHeight-4)y=pointY-tipHeight-12;tip.style.left=`${Math.max(4,x)}px`;tip.style.top=`${Math.max(4,y)}px`
 }
 function fabStack(buttons){return `<div class=fab-stack aria-label="页面操作">${buttons.join('')}</div>`}
 function fabButton(icon,label,action,primary=false,title=''){return `<button class="fab ${primary?'primary':''}" onclick="${action}" title="${title||label}" aria-label="${title||label}"><span class=fab-icon aria-hidden=true>${icon}</span><span class=fab-label>${label}</span></button>`}
-function render(){let d=state.data;if(state.view==='dash'){let b=d.bandwidth||{};return shell(`<div class=cards><div class=card><h3>总流量</h3><div class=big>无限制</div><div class=bar></div></div><div class=card><h3>已用流量</h3><div class=big>${fmt(d.stats.totalBytes)}</div><div class=bar></div></div><div class=card><h3>转发配额</h3><div class=big>无限制</div><div class=bar></div></div><div class=card><h3>已用转发</h3><div class=big>${d.stats.ruleCount}</div><div class=bar></div></div></div><div class=chart-pair><div class=panel><h2>24小时流量统计</h2>${trafficChart()}</div><div class=panel><div class=chart-panel-head><h2>24小时带宽统计</h2><div class=bandwidth-live><span class=download id=bandwidthLiveDownload>下载 ${fmtBandwidth(b.downloadMbps)}</span><span class=upload id=bandwidthLiveUpload>上传 ${fmtBandwidth(b.uploadMbps)}</span><span class=bandwidth-interface id=bandwidthLiveInterface>${b.available?esc(b.interface):'未检测到出口网卡'}</span></div></div><div class=chart-legend><span class=download><i></i>下载</span><span class=upload><i></i>上传</span></div><div id=bandwidthLiveChart>${bandwidthChart()}</div></div></div><div class=panel><h2>转发配置 <span class=muted>${d.stats.ruleCount}</span></h2>${rulesTable(true)}</div>`)}
- if(state.view==='rules'){let next=state.ruleView==='flat'?'grid':'flat',label=state.ruleView==='flat'?'平铺':'方块',icon=state.ruleView==='flat'?'☷':'▦',allExpanded=ruleGroupsAllExpanded(),expandLabel=allExpanded?'一键收起':'一键展开',expandIcon=allExpanded?'▾':'▸';return shell(`<div class=page-with-fabs>${fabStack([fabButton(expandIcon,expandLabel,`toggleAllRuleGroups()`,false,expandLabel+'全部主机分区'),fabButton(icon,label,`setRuleView('${next}')`,false,`切换为${next==='grid'?'方块':'平铺'}视图`),fabButton('⌁','连通性',`checkRuleConnectivity(this)`,false,'检查全部转发连通性'),fabButton('+','新增转发',`openRule()`,true),fabButton('↺','默认排序',`resetListSort('rule')`,false,'清除转发列表排序')])}${rulesTable(false)}</div>`)}
+function render(){let d=state.data;if(state.view==='dash')return shell(`<div class=cards><div class=card><h3>总流量</h3><div class=big>无限制</div><div class=bar></div></div><div class=card><h3>已用流量</h3><div class=big>${fmt(d.stats.totalBytes)}</div><div class=bar></div></div><div class=card><h3>转发配额</h3><div class=big>无限制</div><div class=bar></div></div><div class=card><h3>已用转发</h3><div class=big>${d.stats.ruleCount}</div><div class=bar></div></div></div><div class=panel><h2>24小时流量统计</h2>${trafficChart()}</div><div class=panel><h2>转发配置 <span class=muted>${d.stats.ruleCount}</span></h2>${rulesTable(true)}</div>`)
+ if(state.view==='rules'){let next=state.ruleView==='flat'?'grid':'flat',label=state.ruleView==='flat'?'平铺':'方块',icon=state.ruleView==='flat'?'☷':'▦',allExpanded=ruleGroupsAllExpanded(),expandLabel=allExpanded?'一键收起':'一键展开',expandIcon=allExpanded?'▾':'▸';return shell(`<div class=page-with-fabs>${fabStack([fabButton(expandIcon,expandLabel,`toggleAllRuleGroups()`,false,expandLabel+'全部主机分区'),fabButton(icon,label,`setRuleView('${next}')`,false,`切换为${next==='grid'?'方块':'平铺'}视图`),fabButton('⌁','链路质量',`checkRuleConnectivity(this)`,false,'检测 TCP/UDP 延迟、丢包和抖动'),fabButton('+','新增转发',`openRule()`,true),fabButton('↺','默认排序',`resetListSort('rule')`,false,'清除转发列表排序')])}${rulesTable(false)}</div>`)}
  if(state.view==='targets')return shell(`<div class=page-with-fabs>${fabStack([fabButton('◷','延迟检测',`checkTargetLatency(this)`),fabButton('+','新增主机',`openTarget()`,true),fabButton('↺','默认排序',`resetListSort('target')`,false,'清除主机列表排序')])}<div class=panel><h2>主机管理</h2>${targetsTable()}</div></div>`);
  if(state.view==='firewall')return shell(`<div class=page-with-fabs>${fabStack([fabButton('↻','同步端口',`syncFirewall(this)`),fabButton('+','开放端口',`openFirewall()`,true)])}<div class=panel><h2>防火墙管理</h2><p class=muted>默认拒绝未列出的入站连接，始终保留当前 SSH 端口与 Web 面板 5555/tcp。</p>${firewallTable()}</div></div>`);
- return shell(`<div class=panel><h2>系统设置</h2><div class=field style="max-width:520px"><label>顶部标题</label><div class=actions><input id=panelTitle maxlength=64 value="${esc(d.settings?.panelTitle||'nft-manager')}"><button class=primary onclick="savePanelTitle(this)">保存标题</button></div></div><div class=field style="max-width:520px"><label>首页轮询间隔（秒）</label><div class=actions><input id=dashboardPollSeconds type=number min=2 max=300 step=1 value="${Number(d.settings?.dashboardPollSeconds||10)}"><button class=primary onclick="savePollInterval(this)">保存间隔</button></div><p class=muted>控制流量、规则等完整首页数据刷新，范围 2-300 秒；带宽速率在首页可见时固定每秒刷新。</p></div><div class=field><label>显示模式</label><div class=theme-switch><button class="${state.theme==='light'?'active':''}" onclick="setTheme('light')">日间</button><button class="${state.theme==='dark'?'active':''}" onclick="setTheme('dark')">夜间</button><button class="${state.theme==='system'?'active':''}" onclick="setTheme('system')">跟随系统</button></div></div><section class=update-section><div class=update-section-head><div><h3>在线更新</h3><p class=muted>当前版本 <span class=update-version>v__WEB_PANEL_VERSION__</span>，升级期间 Web 服务会短暂重启。</p></div><button class=primary onclick="checkOnlineUpdate(this)">检查更新</button></div></section><div class=config-transfer><h3>配置迁移</h3><p class=muted>导出全部主机与端口转发；导入时追加到现有配置，并自动同步转发端口防火墙。</p><div class=config-actions><button onclick="exportConfig(this)">导出配置</button><button class=primary onclick="openConfigImport()">导入配置</button></div></div><p>Web 面板地址：<span class=pill>${esc(location.origin)}</span></p><p>默认端口：5555</p><button onclick="openAccount()">修改用户名和密码</button> <button class=danger onclick="showInfo('完整卸载','请在 SSH 菜单执行完整卸载')">完整卸载</button></div>`)}
+ return shell(`<div class=panel><h2>系统设置</h2><div class=field style="max-width:520px"><label>顶部标题</label><div class=actions><input id=panelTitle maxlength=64 value="${esc(d.settings?.panelTitle||'nft-manager')}"><button class=primary onclick="savePanelTitle(this)">保存标题</button></div></div><div class=field style="max-width:520px"><label>首页轮询间隔（秒）</label><div class=actions><input id=dashboardPollSeconds type=number min=2 max=300 step=1 value="${Number(d.settings?.dashboardPollSeconds||10)}"><button class=primary onclick="savePollInterval(this)">保存间隔</button></div><p class=muted>控制流量、规则和状态刷新，范围 2-300 秒。</p></div><div class=field style="max-width:520px"><label class=policy-toggle><span><b>IPv6 原生转发</b><br><small class=muted>目标为 IPv6 或域名具有 AAAA 时生成 IPv6 规则</small></span><input id=ipv6Forwarding type=checkbox ${d.settings?.ipv6Forwarding!==false?'checked':''} onchange="saveIpv6Setting(this)"></label></div><div class=field style="max-width:520px"><label class=policy-toggle><span><b>DDNS 定时解析</b><br><small class=muted>每 5 分钟检查域名 A/AAAA，变化后自动重载并清理旧连接</small></span><input id=ddnsResolveEnabled type=checkbox ${d.settings?.ddnsResolveEnabled!==false?'checked':''} onchange="saveDdnsSettings(this)"></label></div><div class=field><label>显示模式</label><div class=theme-switch><button class="${state.theme==='light'?'active':''}" onclick="setTheme('light')">日间</button><button class="${state.theme==='dark'?'active':''}" onclick="setTheme('dark')">夜间</button><button class="${state.theme==='system'?'active':''}" onclick="setTheme('system')">跟随系统</button></div></div><section class=update-section><div class=update-section-head><div><h3>在线更新</h3><p class=muted>当前版本 <span class=update-version>v__WEB_PANEL_VERSION__</span>，升级期间 Web 服务会短暂重启。</p></div><button class=primary onclick="checkOnlineUpdate(this)">检查更新</button></div></section><div class=config-transfer><h3>配置迁移</h3><p class=muted>导出全部主机与端口转发；导入时追加到现有配置，并自动同步转发端口防火墙。</p><div class=config-actions><button onclick="exportConfig(this)">导出配置</button><button class=primary onclick="openConfigImport()">导入配置</button></div></div><p>Web 面板地址：<span class=pill>${esc(location.origin)}</span></p><p>默认端口：5555</p><button onclick="openAccount()">修改用户名和密码</button> <button class=danger onclick="showInfo('完整卸载','请在 SSH 菜单执行完整卸载')">完整卸载</button></div>`)}
 function setRuleView(view){state.ruleView=view;localStorage.setItem('nft_manager_rule_view',view);render()}
 function ruleGroupIps(){return [...new Set([...(state.data?.targets||[]).map(t=>t.ip),...(state.data?.rules||[]).map(r=>r.ip)])]}
 function saveCollapsedRuleGroups(){localStorage.setItem('nft_manager_collapsed_rule_groups',JSON.stringify([...state.collapsedRuleGroups]))}
@@ -2504,22 +2517,22 @@ function sortStrip(kind,items,grid=false){return `<div class="sort-strip ${grid?
 function probeSortValue(result){return result&&result.reachable&&!result.skipped?Number(result.latency||0):Number.POSITIVE_INFINITY}
 function stableNumericSort(items,sort,valueOf){if(!sort.key)return items.slice();let factor=sort.direction==='desc'?-1:1;return items.map((item,index)=>({item,index,value:Number(valueOf(item,sort.key))})).sort((a,b)=>{let av=Number.isFinite(a.value)?a.value:Number.POSITIVE_INFINITY,bv=Number.isFinite(b.value)?b.value:Number.POSITIVE_INFINITY;if(av===bv)return a.index-b.index;return (av<bv?-1:1)*factor}).map(entry=>entry.item)}
 function sortRules(rules){return stableNumericSort(rules,state.ruleSort,(r,key)=>key==='upload'?(r.uploadBytes||0):key==='download'?(r.downloadBytes||0):key==='total'?(r.totalBytes||0):probeSortValue(state.ruleConnectivity[r.lport]))}
-function probePill(result,label,action=''){let stateClass='pending',value='未检测';if(result?.skipped){stateClass='off';value='已关闭'}else if(result&&!result.reachable){stateClass='bad';value='不可达'}else if(result?.reachable){let ms=Number(result.latency||0);stateClass=ms<100?'good':ms<1000?'warn':'slow';value=`${ms.toFixed(ms<10?1:0)} ms`}if(!action&&label==='延迟')action="checkRowProbe(this,'target')";if(!action&&label==='连通性')action="checkRowProbe(this,'rule')";let content=`<i></i>${label}<b>${value}</b>`;return action?`<button type=button class="probe-pill probe-button ${stateClass}" onclick="${action}" title="点击立即检测${label}">${content}</button>`:`<span class="probe-pill ${stateClass}">${content}</span>`}
+function metricValue(value,suffix){return value===null||value===undefined?'-':`${Number(value).toFixed(Number(value)<10?1:0)}${suffix}`}
+function protocolQuality(name,result){if(!result)return `<div class="quality-row pending"><b>${name.toUpperCase()}</b><span>未检测</span></div>`;let cls=result.reachable?(Number(result.packetLoss||0)>0?'warn':'good'):'bad';return `<div class="quality-row ${cls}"><b>${name.toUpperCase()}</b><span>延迟 ${metricValue(result.latency,' ms')}</span><span>丢包 ${metricValue(result.packetLoss,'%')}</span><span>抖动 ${metricValue(result.jitter,' ms')}</span></div>`}
+function probePill(result,label,action=''){if(label==='链路质量'){let protocols=result?.protocols||{},content=result?.skipped?'<div class="quality-row off"><b>规则</b><span>已关闭</span></div>':['tcp','udp'].filter(name=>name in protocols).map(name=>protocolQuality(name,protocols[name])).join('')||'<div class="quality-row pending"><b>链路</b><span>未检测</span></div>';return `<button type=button class=quality-probe onclick="${action||"checkRowProbe(this,'rule')"}" title="点击检测 TCP/UDP 链路质量">${content}</button>`}let stateClass='pending',value='未检测';if(result?.skipped){stateClass='off';value='已关闭'}else if(result&&!result.reachable){stateClass='bad';value='不可达'}else if(result?.reachable){value=`${metricValue(result.latency,' ms')} / 丢包 ${metricValue(result.packetLoss,'%')} / 抖动 ${metricValue(result.jitter,' ms')}`;stateClass=Number(result.packetLoss||0)>0?'warn':'good'}if(!action&&label==='延迟')action="checkRowProbe(this,'target')";let content=`<i></i>${label}<b>${value}</b>`;return action?`<button type=button class="probe-pill probe-button ${stateClass}" onclick="${action}" title="点击立即检测${label}">${content}</button>`:`<span class="probe-pill ${stateClass}">${content}</span>`}
 function checkRowProbe(btn,kind){let row=btn.closest('tr');if(kind==='target'){let ip=row?.querySelector('[data-label="IP / 域名"]')?.textContent.trim();if(ip)checkTargetLatency(btn,false,ip);return}let raw=row?.querySelector('[data-label="入口"]')?.textContent.trim()||btn.closest('.rule-card')?.querySelector('.route')?.textContent.split('→')[0].trim(),lport=Number(raw);if(Number.isInteger(lport)&&lport>=1&&lport<=65535)checkRuleConnectivity(btn,false,lport);else toast('转发端口无效','error')}
 function ruleKey(r){return `${r.lport}|${r.ip}|${r.dport}`}
-function ruleRate(r){return state.ruleRates[ruleKey(r)]||null}
-function ruleIsActive(r){let rate=ruleRate(r);return rate&&typeof rate.active==='boolean'?rate.active:!!r.active}
-function fmtRate(value){return `${fmt(Math.max(0,Math.round(Number(value)||0)))}/s`}
-function liveRateMarkup(r,active=ruleIsActive(r)){if(!r.enabled||!active)return '<span class=muted>-</span>';let rate=ruleRate(r)||{};return `<span class=live-rate><span class=upload title="实时上传速率">↑ ${fmtRate(rate.uploadBps)}</span><span class=download title="实时下载速率">↓ ${fmtRate(rate.downloadBps)}</span></span>`}
+function ruleIsActive(r){return !!r.active}
+
 function groupedRules(rules){let byIp=new Map();(state.data.targets||[]).forEach(t=>byIp.set(t.ip,{ip:t.ip,alias:t.alias||t.ip,rules:[]}));rules.forEach(r=>{if(!byIp.has(r.ip))byIp.set(r.ip,{ip:r.ip,alias:r.targetAlias||r.ip,rules:[]});byIp.get(r.ip).rules.push(r)});return [...byIp.values()]}
 function ruleGroupSection(group,content){let collapsed=state.collapsedRuleGroups.has(group.ip),count=`${group.rules.length} 条转发`;return `<section class="rule-group ${collapsed?'collapsed':''}"><button type=button class=rule-group-toggle onclick='toggleRuleGroup(${JSON.stringify(group.ip)})' aria-expanded="${!collapsed}" title="${collapsed?'展开':'收起'} ${esc(group.alias)}"><span class=rule-group-chevron aria-hidden=true>${collapsed?'▸':'▾'}</span><span class=rule-group-title><strong>${esc(group.alias)}</strong><span class=rule-group-ip>${esc(group.ip)}</span></span><span class=rule-group-count>${count}</span></button>${collapsed?'':`<div class=rule-group-body>${content}</div>`}</section>`}
-function ruleCardMarkup(r,showTarget=true){let active=ruleIsActive(r);return `<article class="rule-card ${r.enabled?'':'disabled'}"><div class=rule-card-top><h3>${esc(ruleName(r))}</h3>${ruleSwitch(r)}</div>${showTarget?`<div class=muted>${esc(r.targetAlias||'-')} / ${esc(r.ip)}</div>`:''}<div class=route>${r.lport} → ${r.dport}</div><div class=metrics><span class="metric upload">上传<br>${fmt(r.uploadBytes)}</span><span class="metric download">下载<br>${fmt(r.downloadBytes)}</span><span class="metric total">总计<br>${fmt(r.totalBytes)}</span></div>${rulePolicySummary(r)}<p data-rule-status="${r.lport}">${policyBadge(r,active)}</p><div class="live-rate-slot mobile-rate-card" data-rule-rate="${r.lport}">${liveRateMarkup(r,active)}</div>${probePill(state.ruleConnectivity[r.lport],'连通性')}<div class=actions>${ruleActions(r)}</div><div class="live-rate-slot desktop-rate-card" data-rule-rate="${r.lport}">${liveRateMarkup(r,active)}</div></article>`}
-function ruleRowMarkup(r,showTarget=true){let active=ruleIsActive(r);return `<tr>${showTarget?`<td data-label="目标主机">${esc(r.targetAlias||'-')}<br><span class=muted>${esc(r.ip)}</span></td>`:''}<td data-label="别名">${esc(ruleName(r))}</td><td data-label="入口">${r.lport}</td><td data-label="出口">${r.dport}</td><td data-label="上传" class="metric upload">${fmt(r.uploadBytes)}</td><td data-label="下载" class="metric download">${fmt(r.downloadBytes)}</td><td data-label="总计" class="metric total">${fmt(r.totalBytes)}</td><td data-label="实时" class="live-rate-slot mobile-rate-cell" data-rule-rate="${r.lport}">${liveRateMarkup(r,active)}</td><td data-label="策略">${rulePolicySummary(r)}</td><td data-label="连通性">${probePill(state.ruleConnectivity[r.lport],'连通性')}</td><td data-label="状态" data-rule-status="${r.lport}">${policyBadge(r,active)}</td><td data-label="操作" class=actions>${ruleSwitch(r)}${ruleActions(r)}</td><td data-label="实时" class="live-rate-slot desktop-rate-cell" data-rule-rate="${r.lport}">${liveRateMarkup(r,active)}</td></tr>`}
+function ruleCardMarkup(r,showTarget=true){let active=ruleIsActive(r);return `<article class="rule-card ${r.enabled?'':'disabled'}"><div class=rule-card-top><h3>${esc(ruleName(r))}</h3>${ruleSwitch(r)}</div>${showTarget?`<div class=muted>${esc(r.targetAlias||'-')} / ${esc(r.ip)}</div>`:''}<div class=route><span class=protocol-badge>${esc((r.protocol||'tcp+udp').toUpperCase())}</span> ${r.lport} → ${r.dport}</div><div class=metrics><span class="metric upload">上传<br>${fmt(r.uploadBytes)}</span><span class="metric download">下载<br>${fmt(r.downloadBytes)}</span><span class="metric total">总计<br>${fmt(r.totalBytes)}</span></div>${rulePolicySummary(r)}<p data-rule-status="${r.lport}">${policyBadge(r,active)}</p>${probePill(state.ruleConnectivity[r.lport],'链路质量')}<div class=actions>${ruleActions(r)}</div></article>`}
+function ruleRowMarkup(r,showTarget=true){let active=ruleIsActive(r);return `<tr>${showTarget?`<td data-label="目标主机">${esc(r.targetAlias||'-')}<br><span class=muted>${esc(r.ip)}</span></td>`:''}<td data-label="别名">${esc(ruleName(r))}</td><td data-label="协议"><span class=protocol-badge>${esc((r.protocol||'tcp+udp').toUpperCase())}</span></td><td data-label="入口">${r.lport}</td><td data-label="出口">${r.dport}</td><td data-label="上传" class="metric upload">${fmt(r.uploadBytes)}</td><td data-label="下载" class="metric download">${fmt(r.downloadBytes)}</td><td data-label="总计" class="metric total">${fmt(r.totalBytes)}</td><td data-label="策略">${rulePolicySummary(r)}</td><td data-label="链路质量">${probePill(state.ruleConnectivity[r.lport],'链路质量')}</td><td data-label="状态" data-rule-status="${r.lport}">${policyBadge(r,active)}</td><td data-label="操作" class=actions>${ruleSwitch(r)}${ruleActions(r)}</td></tr>`}
 function rulesTable(limit,sourceRules=null){
- let sortable=!limit&&!sourceRules,rules=(sourceRules||state.data.rules).slice();if(sortable)rules=sortRules(rules);rules=rules.slice(0,limit?8:9999);let controls=sortable?sortStrip('rule',[['upload','上传'],['download','下载'],['total','总计'],['connectivity','连通性']],state.ruleView==='grid'):'';
- if(sortable){let groups=groupedRules(rules);if(!groups.length)return `${controls}<div class=rule-table-wrap><table class=table><tbody><tr><td class=muted>暂无转发</td></tr></tbody></table></div>`;if(state.ruleView==='grid'){let sections=groups.map(group=>ruleGroupSection(group,`<div class=rule-grid>${group.rules.map(r=>ruleCardMarkup(r,false)).join('')||'<span class=muted>暂无转发</span>'}</div>`)).join('');return `${controls}<div class=rule-groups>${sections}</div>`}let upload=sortButton('rule','upload','上传'),download=sortButton('rule','download','下载'),total=sortButton('rule','total','总计'),connectivity=sortButton('rule','connectivity','连通性'),head=`<thead><tr><th>别名</th><th>入口</th><th>出口</th><th class="metric upload">${upload}</th><th class="metric download">${download}</th><th class="metric total">${total}</th><th>策略</th><th>${connectivity}</th><th>状态</th><th>操作</th><th>实时</th></tr></thead>`,sections=groups.map(group=>{let rows=group.rules.map(r=>ruleRowMarkup(r,false)).join('')||'<tr><td colspan=11 class=muted>该主机暂无转发</td></tr>';return ruleGroupSection(group,`<div class=rule-table-wrap><table class=table>${head}<tbody>${rows}</tbody></table></div>`)}).join('');return `${controls}<div class=rule-groups>${sections}</div>`}
+ let sortable=!limit&&!sourceRules,rules=(sourceRules||state.data.rules).slice();if(sortable)rules=sortRules(rules);rules=rules.slice(0,limit?8:9999);let controls=sortable?sortStrip('rule',[['upload','上传'],['download','下载'],['total','总计'],['connectivity','链路质量']],state.ruleView==='grid'):'';
+ if(sortable){let groups=groupedRules(rules);if(!groups.length)return `${controls}<div class=rule-table-wrap><table class=table><tbody><tr><td class=muted>暂无转发</td></tr></tbody></table></div>`;if(state.ruleView==='grid'){let sections=groups.map(group=>ruleGroupSection(group,`<div class=rule-grid>${group.rules.map(r=>ruleCardMarkup(r,false)).join('')||'<span class=muted>暂无转发</span>'}</div>`)).join('');return `${controls}<div class=rule-groups>${sections}</div>`}let upload=sortButton('rule','upload','上传'),download=sortButton('rule','download','下载'),total=sortButton('rule','total','总计'),connectivity=sortButton('rule','connectivity','链路质量'),head=`<thead><tr><th>别名</th><th>协议</th><th>入口</th><th>出口</th><th class="metric upload">${upload}</th><th class="metric download">${download}</th><th class="metric total">${total}</th><th>策略</th><th>${connectivity}</th><th>状态</th><th>操作</th></tr></thead>`,sections=groups.map(group=>{let rows=group.rules.map(r=>ruleRowMarkup(r,false)).join('')||'<tr><td colspan=11 class=muted>该主机暂无转发</td></tr>';return ruleGroupSection(group,`<div class=rule-table-wrap><table class=table>${head}<tbody>${rows}</tbody></table></div>`)}).join('');return `${controls}<div class=rule-groups>${sections}</div>`}
  let rows=rules.map(r=>ruleRowMarkup(r,true)).join('');
- return `${controls}<div class=rule-table-wrap><table class=table><thead><tr><th>目标主机</th><th>别名</th><th>入口</th><th>出口</th><th class="metric upload">上传</th><th class="metric download">下载</th><th class="metric total">总计</th><th>策略</th><th>连通性</th><th>状态</th><th>操作</th><th>实时</th></tr></thead><tbody>${rows||'<tr><td colspan=12 class=muted>暂无转发</td></tr>'}</tbody></table></div>`
+ return `${controls}<div class=rule-table-wrap><table class=table><thead><tr><th>目标主机</th><th>别名</th><th>协议</th><th>入口</th><th>出口</th><th class="metric upload">上传</th><th class="metric download">下载</th><th class="metric total">总计</th><th>策略</th><th>链路质量</th><th>状态</th><th>操作</th></tr></thead><tbody>${rows||'<tr><td colspan=12 class=muted>暂无转发</td></tr>'}</tbody></table></div>`
 }
 async function toggleRule(lport,enabled){try{await api('/api/rules/toggle',{method:'POST',body:JSON.stringify({lport,enabled}),timeout:30000});document.querySelector('.target-rules-layer')?.remove();await load()}catch(e){toast(msg(e),'error');await load()}}
 function targetsTable(){let summary={};state.data.rules.forEach(r=>{let s=summary[r.ip]||(summary[r.ip]={count:0,upload:0,download:0,total:0});s.count++;s.upload+=r.uploadBytes||0;s.download+=r.downloadBytes||0;s.total+=r.totalBytes||0});let items=state.data.targets.map(target=>({target,summary:summary[target.ip]||{count:0,upload:0,download:0,total:0}}));items=stableNumericSort(items,state.targetSort,(item,key)=>key==='upload'?item.summary.upload:key==='download'?item.summary.download:key==='total'?item.summary.total:probeSortValue(state.targetLatency[item.target.ip]));let rows=items.map(item=>{let t=item.target,s=item.summary;return `<tr><td data-label="别名">${t.alias}</td><td data-label="IP / 域名">${t.ip}</td><td data-label="规则数">${s.count?`<button class=count-button onclick='openTargetRules(${JSON.stringify(t)})'>${s.count}</button>`:'0'}</td><td data-label="上传" class="metric upload">${fmt(s.upload)}</td><td data-label="下载" class="metric download">${fmt(s.download)}</td><td data-label="总计" class="metric total">${fmt(s.total)}</td><td data-label="延迟">${probePill(state.targetLatency[t.ip],'延迟')}</td><td data-label="操作" class=actions><button onclick='traceTarget(${JSON.stringify(t)})'>NextTrace 路由</button><button onclick='openTarget(${JSON.stringify(t)})'>编辑</button><button class=danger onclick='delTarget(${JSON.stringify(t)})'>删除</button></td></tr>`}).join(''),controls=sortStrip('target',[['upload','上传'],['download','下载'],['total','总计'],['latency','延迟']]),latency=sortButton('target','latency','延迟'),upload=sortButton('target','upload','上传'),download=sortButton('target','download','下载'),total=sortButton('target','total','总计');return `${controls}<div class=rule-table-wrap><table class=table><thead><tr><th>别名</th><th>IP / 域名</th><th>规则数</th><th class="metric upload">${upload}</th><th class="metric download">${download}</th><th class="metric total">${total}</th><th>${latency}</th><th>操作</th></tr></thead><tbody>${rows||'<tr><td colspan=8 class=muted>暂无主机</td></tr>'}</tbody></table></div>`}
@@ -2530,7 +2543,7 @@ async function saveFirewall(btn){await runAction(btn,async()=>{await api('/api/f
 function delFirewall(port,protocol){confirmDialog('关闭端口',`确认关闭 ${port}/${protocol}？`,async()=>{await api('/api/firewall/delete',{method:'POST',body:JSON.stringify({port,protocol}),timeout:30000});await load()})}
 async function syncFirewall(btn){await runAction(btn,async()=>{await api('/api/firewall/sync',{method:'POST',body:'{}',timeout:30000});await load();toast('已同步现有转发端口','success')})}
 async function checkTargetLatency(btn,quiet=false,ip=''){await runAction(btn,async()=>{let result=await api('/api/targets/latency',{method:'POST',body:JSON.stringify(ip?{ip}:{}),timeout:60000}),results=result.results||{};state.targetLatency=ip?{...state.targetLatency,...results}:results;render();if(!quiet)toast(ip?`已检测主机 ${ip} 的延迟`:'延迟检测完成','success')})}
-async function checkRuleConnectivity(btn,quiet=false,lport=''){await runAction(btn,async()=>{let port=lport===''?'':Number(lport);if(port!==''&&(!Number.isInteger(port)||port<1||port>65535))throw new Error('转发端口无效');let result=await api('/api/rules/connectivity',{method:'POST',body:JSON.stringify(port!==''?{lport:port}:{}),timeout:60000}),results=result.results||{};state.ruleConnectivity=port!==''?{...state.ruleConnectivity,...results}:results;render();if(!quiet)toast(port!==''?`已检测转发端口 ${port} 的连通性`:'连通性检查完成','success')})}
+async function checkRuleConnectivity(btn,quiet=false,lport=''){await runAction(btn,async()=>{let port=lport===''?'':Number(lport);if(port!==''&&(!Number.isInteger(port)||port<1||port>65535))throw new Error('转发端口无效');let result=await api('/api/rules/connectivity',{method:'POST',body:JSON.stringify(port!==''?{lport:port}:{}),timeout:120000}),results=result.results||{};state.ruleConnectivity=port!==''?{...state.ruleConnectivity,...results}:results;render();if(!quiet)toast(port!==''?`已检测转发端口 ${port} 的链路质量`:'TCP/UDP 链路质量检测完成','success')})}
 function autoProbeCurrentView(){if(!state.data||state.autoProbeView===state.view)return;if(state.view==='dash'){state.autoProbeView='dash';checkRuleConnectivity(null,true)}else if(state.view==='targets'){state.autoProbeView='targets';checkTargetLatency(null,true)}else if(state.view==='rules'){state.autoProbeView='rules';checkRuleConnectivity(null,true)}}
 function ansiToHtml(text){let colors={30:'#111827',31:'#ff7b86',32:'#8bd49c',33:'#e6c27a',34:'#82b1ff',35:'#f38ac2',36:'#70d6e5',37:'#f1eadb',90:'#8a9499',91:'#ff8f9a',92:'#a4e5ae',93:'#f4d68f',94:'#9bc1ff',95:'#f5a5cf',96:'#91e2ed',97:'#ffffff'},fg='',bold=false,out='',last=0,re=/\x1b\[([0-9;]*)m/g,esc=s=>s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),safe=s=>{let p=0,result='',urls=/https?:\/\/[^\s<>"']+/g,m;while((m=urls.exec(s))){result+=esc(s.slice(p,m.index));let url=esc(m[0]);result+=`<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`;p=urls.lastIndex}return result+esc(s.slice(p))},paint=s=>{if(!s)return;let style=[fg&&`color:${fg}`,bold&&'font-weight:700'].filter(Boolean).join(';'),content=safe(s);out+=style?`<span style="${style}">${content}</span>`:content},match;while((match=re.exec(text))){paint(text.slice(last,match.index));let codes=(match[1]||'0').split(';').map(Number);for(let i=0;i<codes.length;i++){let c=codes[i];if(c===0){fg='';bold=false}else if(c===1)bold=true;else if(c===22)bold=false;else if(c===39)fg='';else if(colors[c])fg=colors[c];else if(c===38&&codes[i+1]===2&&codes.length>=i+4){fg=`rgb(${codes[i+2]},${codes[i+3]},${codes[i+4]})`;i+=4}else if(c===38&&codes[i+1]===5&&codes.length>=i+2){let n=codes[i+2],v=n<16?(colors[[30,31,32,33,34,35,36,37,90,91,92,93,94,95,96,97][n]]||'#f1eadb'):n>=232?`rgb(${8+(n-232)*10},${8+(n-232)*10},${8+(n-232)*10})`:`rgb(${Math.floor((n-16)/36)*51},${Math.floor((n-16)%36/6)*51},${(n-16)%6*51})`;fg=v;i+=2}}last=re.lastIndex}paint(text.slice(last));return out}
 function traceTarget(t){let layer=modal(`<h2>NextTrace 路由</h2><p class=dialog-copy data-trace-target></p><pre class=trace-output><code>正在从本机执行 nexttrace，请稍候...</code></pre><div class=dialog-actions><button class=primary data-close>关闭</button></div>`),code=layer.querySelector('code');layer.querySelector('.dialog').classList.add('trace-dialog');layer.querySelector('[data-trace-target]').textContent=`目标主机：${t.alias} (${t.ip})`;layer.querySelector('[data-close]').addEventListener('click',()=>layer.remove());api('/api/targets/trace',{method:'POST',body:JSON.stringify({ip:t.ip}),timeout:125000}).then(r=>{code.innerHTML=ansiToHtml((r.output||'NextTrace 未返回输出。').replace(/\r\n?/g,'\n'))}).catch(e=>{if(e.status===401){layer.remove();expireSession();return}code.textContent=`路由执行失败：${msg(e)}`})}
@@ -2540,8 +2553,8 @@ function confirmDialog(title,text,action){let layer=modal(`<h2>${title}</h2><p c
 document.addEventListener('keydown',e=>{let layers=document.querySelectorAll('.modal'),layer=layers[layers.length-1];if(!layer)return;if(layer.dataset.locked==='true'){if(e.key==='Escape'||e.key==='Enter')e.preventDefault();return}if(e.key==='Escape'){e.preventDefault();layer.remove();return}if(e.key==='Enter'&&!e.shiftKey&&e.target.tagName!=='TEXTAREA'){let button=layer.querySelector('[data-confirm],button.primary');if(button&&!button.disabled){e.preventDefault();button.click()}}})
 function parsePorts(value){let ports=value.trim().split(/[ ,]+/).filter(Boolean);if(!ports.length)throw new Error('请至少输入一个入口端口');let seen=new Set;for(let port of ports){if(!/^[0-9]+$/.test(port)||Number(port)<1||Number(port)>65535)throw new Error(`端口无效: ${port}；仅支持单个端口，请用空格或英文逗号分隔`);if(seen.has(port))throw new Error(`端口重复: ${port}`);seen.add(port)}return ports}
 function openRule(r=null){
- state.edit=r;let custom=r&&r.lport!==r.dport,stats=r?.statsMode||'total',limited=r?.lifetimeMode==='limited',quota=!!r?.quotaEnabled,expiryMode=r?'custom':'months',resetMode=r?.resetMode||'anniversary',quotaGb=r?.quotaBytes?(r.quotaBytes/1073741824).toFixed(2).replace(/\.00$/,''):'100',opts=state.data.targets.map(t=>`<option value="${t.ip}" ${r&&r.ip===t.ip?'selected':''}>${esc(t.alias)} / ${esc(t.ip)}</option>`).join(''),firewallOption=r?'':`<div class=field><label class=firewall-check><input id=openFirewall type=checkbox checked>同时开放此端口</label></div>`;
- let layer=modal(`<h2>${r?'编辑转发':'新增转发'}</h2><div class=grid><div class=field><label>目标主机</label><select id=ip>${opts}</select></div><div class=field><label>转发别名</label><input id=alias value="${esc(r?.alias||'')}"></div></div><div class=field><label>入口端口</label><input id=ports value="${r?.lport||''}" placeholder="例如：80 443,10000"></div><div class=grid><div class=field><label>出口映射</label><select id=mode onchange="document.getElementById('outBox').classList.toggle('hidden',this.value==='same')"><option value=same ${!custom?'selected':''}>与入口端口一致</option><option value=start ${custom?'selected':''}>指定出口起始端口</option></select></div><div class="field ${custom?'':'hidden'}" id=outBox><label>出口起始端口</label><input id=out value="${custom?r.dport:''}" placeholder="多端口将按输入顺序递增"></div></div><div class=field><label>统计口径</label><select id=statsMode><option value=upload ${stats==='upload'?'selected':''}>上传流量</option><option value=download ${stats==='download'?'selected':''}>下载流量</option><option value=total ${stats==='total'?'selected':''}>上传 + 下载总计</option></select></div><div class=field><label>描述</label><textarea id=desc>${esc(r?.desc||'')}</textarea></div>${firewallOption}
+ state.edit=r;let custom=r&&r.lport!==r.dport,stats=r?.statsMode||'total',protocol=r?.protocol||'tcp+udp',limited=r?.lifetimeMode==='limited',quota=!!r?.quotaEnabled,expiryMode=r?'custom':'months',resetMode=r?.resetMode||'anniversary',quotaGb=r?.quotaBytes?(r.quotaBytes/1073741824).toFixed(2).replace(/\.00$/,''):'100',opts=state.data.targets.map(t=>`<option value="${t.ip}" ${r&&r.ip===t.ip?'selected':''}>${esc(t.alias)} / ${esc(t.ip)}</option>`).join(''),firewallOption=r?'':`<div class=field><label class=firewall-check><input id=openFirewall type=checkbox checked>同时开放所选协议端口</label></div>`;
+ let layer=modal(`<h2>${r?'编辑转发':'新增转发'}</h2><div class=grid><div class=field><label>目标主机</label><select id=ip>${opts}</select></div><div class=field><label>转发别名</label><input id=alias value="${esc(r?.alias||'')}"></div></div><div class=grid><div class=field><label>入口端口</label><input id=ports value="${r?.lport||''}" placeholder="例如：80 443,10000"></div><div class=field><label>转发协议</label><select id=protocol><option value=tcp ${protocol==='tcp'?'selected':''}>仅 TCP</option><option value=udp ${protocol==='udp'?'selected':''}>仅 UDP</option><option value=tcp+udp ${protocol==='tcp+udp'?'selected':''}>TCP + UDP</option></select></div></div><div class=grid><div class=field><label>出口映射</label><select id=mode onchange="document.getElementById('outBox').classList.toggle('hidden',this.value==='same')"><option value=same ${!custom?'selected':''}>与入口端口一致</option><option value=start ${custom?'selected':''}>指定出口起始端口</option></select></div><div class="field ${custom?'':'hidden'}" id=outBox><label>出口起始端口</label><input id=out value="${custom?r.dport:''}" placeholder="多端口将按输入顺序递增"></div></div><div class=field><label>统计口径</label><select id=statsMode><option value=upload ${stats==='upload'?'selected':''}>上传流量</option><option value=download ${stats==='download'?'selected':''}>下载流量</option><option value=total ${stats==='total'?'selected':''}>上传 + 下载总计</option></select></div><div class=field><label>描述</label><textarea id=desc>${esc(r?.desc||'')}</textarea></div>${firewallOption}
  <section class=policy-section><h3>端口策略</h3><div class=grid><div class=field><label>有效期</label><select id=lifetimeMode onchange="syncPolicyForm()"><option value=permanent ${!limited?'selected':''}>长期有效</option><option value=limited ${limited?'selected':''}>设置有效期</option></select></div><div class="field ${limited?'':'hidden'}" id=expiryModeBox><label>到期计算方式</label><select id=expiryMode onchange="syncPolicyForm()"><option value=months ${expiryMode==='months'?'selected':''}>按月计算</option><option value=custom ${expiryMode==='custom'?'selected':''}>自定义日期</option></select></div></div><div class="grid ${limited?'':'hidden'}" id=expiryFields><div class="field ${expiryMode==='months'?'':'hidden'}" id=durationBox><label>有效月数</label><input id=durationMonths type=number min=1 max=120 step=1 value=1 oninput="syncPolicyForm()"></div><div class="field ${expiryMode==='custom'?'':'hidden'}" id=expiresBox><label>到期时间（北京时间）</label><input id=expiresAt type=datetime-local value="${dateInputValue(r?.expiresAt)}" onchange="syncPolicyForm()"></div></div>
  <div class=field><label class=policy-toggle><span><b>流量配额</b><br><small class=muted>达到额度后暂停，下个周期自动恢复</small></span><input id=quotaEnabled type=checkbox ${quota?'checked':''} onchange="syncPolicyForm()"></label></div><div id=quotaFields class="${quota?'':'hidden'}"><div class=grid><div class=field><label>每周期额度（GB）</label><input id=quotaGb type=number min=.01 step=.01 value="${quotaGb}" oninput="syncPolicyForm()"></div><div class=field><label>配额统计口径</label><select id=quotaMode onchange="syncPolicyForm()"><option value=total ${r?.quotaMode!=='upload'&&r?.quotaMode!=='download'?'selected':''}>上传 + 下载总计</option><option value=upload ${r?.quotaMode==='upload'?'selected':''}>仅上传</option><option value=download ${r?.quotaMode==='download'?'selected':''}>仅下载</option></select></div></div><div class=grid><div class=field><label>重置方式</label><select id=resetMode onchange="syncPolicyForm()"><option value=anniversary ${resetMode==='anniversary'?'selected':''}>随创建日每月重置</option><option value=custom ${resetMode==='custom'?'selected':''}>自定义下次重置时间</option></select></div><div class="field ${resetMode==='custom'?'':'hidden'}" id=nextResetBox><label>下次重置时间（北京时间）</label><input id=nextResetAt type=datetime-local value="${dateInputValue(r?.nextResetAt)}" onchange="syncPolicyForm()"></div></div>${r&&quota?`<label class=firewall-check><input id=resetPeriodNow type=checkbox>保存后立即开始新周期，并将本周期用量归零</label>`:''}</div><div class=policy-preview id=policyPreview></div></section>
  <div class=dialog-actions><button class=ghost onclick="this.closest('.modal').remove()">取消</button><button class=primary onclick="saveRule(this)">保存</button></div>`);syncPolicyForm(layer)
@@ -2549,7 +2562,7 @@ function openRule(r=null){
 function previewMonthDate(months){let d=new Date;d.setMonth(d.getMonth()+Number(months||0));return new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(d).replaceAll('/','-')}
 function syncPolicyForm(scope=document){let lifetime=scope.querySelector('#lifetimeMode')?.value||'permanent',limited=lifetime==='limited',expiry=scope.querySelector('#expiryMode')?.value||'months',quota=!!scope.querySelector('#quotaEnabled')?.checked,reset=scope.querySelector('#resetMode')?.value||'anniversary';scope.querySelector('#expiryModeBox')?.classList.toggle('hidden',!limited);scope.querySelector('#expiryFields')?.classList.toggle('hidden',!limited);scope.querySelector('#durationBox')?.classList.toggle('hidden',!limited||expiry!=='months');scope.querySelector('#expiresBox')?.classList.toggle('hidden',!limited||expiry!=='custom');scope.querySelector('#quotaFields')?.classList.toggle('hidden',!quota);scope.querySelector('#nextResetBox')?.classList.toggle('hidden',!quota||reset!=='custom');let preview=scope.querySelector('#policyPreview');if(!preview)return;let expiryText=!limited?'长期有效':expiry==='months'?`${scope.querySelector('#durationMonths')?.value||1} 个月，预计 ${previewMonthDate(scope.querySelector('#durationMonths')?.value||1)} 到期`:`${scope.querySelector('#expiresAt')?.value||'未选择'} 到期`,quotaText=!quota?'不限流量':`每周期 ${scope.querySelector('#quotaGb')?.value||0} GB（${scope.querySelector('#quotaMode')?.selectedOptions?.[0]?.textContent||'总计'}），${reset==='anniversary'?'每月按创建时间重置':scope.querySelector('#nextResetAt')?.value+' 首次重置'}`;preview.textContent=`${expiryText}；${quotaText}。流量用尽会暂停，到下个周期自动恢复；最终到期后不会自动恢复。`}
 function collectRulePolicy(){let lifetimeMode=document.getElementById('lifetimeMode').value,expiryMode=document.getElementById('expiryMode').value,quotaEnabled=document.getElementById('quotaEnabled').checked,body={lifetimeMode,expiryMode,quotaEnabled};if(lifetimeMode==='limited'){if(expiryMode==='months')body.durationMonths=document.getElementById('durationMonths').value;else body.expiresAt=document.getElementById('expiresAt').value}if(quotaEnabled){body.quotaGb=document.getElementById('quotaGb').value;body.quotaMode=document.getElementById('quotaMode').value;body.resetMode=document.getElementById('resetMode').value;if(body.resetMode==='custom')body.nextResetAt=document.getElementById('nextResetAt').value;body.resetPeriodNow=!!document.getElementById('resetPeriodNow')?.checked}return body}
-async function saveRule(btn){await runAction(btn,async()=>{let mode=document.getElementById('mode').value,out=document.getElementById('out').value.trim(),open=document.getElementById('openFirewall'),body={ip:document.getElementById('ip').value,ports:parsePorts(document.getElementById('ports').value),mode,alias:document.getElementById('alias').value,desc:document.getElementById('desc').value,statsMode:document.getElementById('statsMode').value,openFirewall:open?open.checked:true,...collectRulePolicy()};if(mode==='start')body.outStart=out;if(state.edit){body.oldLport=state.edit.lport;await api('/api/rules/update',{method:'POST',body:JSON.stringify(body),timeout:30000})}else await api('/api/rules/add',{method:'POST',body:JSON.stringify(body),timeout:30000});btn.closest('.modal')?.remove();document.querySelector('.target-rules-layer')?.remove();state.autoProbeView='';state.ruleConnectivity={};await load();if(!['rules','dash'].includes(state.view))await checkRuleConnectivity(null,true)})}
+async function saveRule(btn){await runAction(btn,async()=>{let mode=document.getElementById('mode').value,out=document.getElementById('out').value.trim(),open=document.getElementById('openFirewall'),body={ip:document.getElementById('ip').value,ports:parsePorts(document.getElementById('ports').value),protocol:document.getElementById('protocol').value,mode,alias:document.getElementById('alias').value,desc:document.getElementById('desc').value,statsMode:document.getElementById('statsMode').value,openFirewall:open?open.checked:true,...collectRulePolicy()};if(mode==='start')body.outStart=out;if(state.edit){body.oldLport=state.edit.lport;await api('/api/rules/update',{method:'POST',body:JSON.stringify(body),timeout:30000})}else await api('/api/rules/add',{method:'POST',body:JSON.stringify(body),timeout:30000});btn.closest('.modal')?.remove();document.querySelector('.target-rules-layer')?.remove();state.autoProbeView=state.view;state.ruleConnectivity={};await load();await checkRuleConnectivity(null,true)})}
 function resetRulePeriod(lport){confirmDialog('重置本周期流量','确认立即开始新的流量周期？历史累计流量不会清零。',async()=>{await api('/api/rules/reset-period',{method:'POST',body:JSON.stringify({lport}),timeout:30000});await load();toast('本周期流量已重置','success')})}
 function delRules(lports){let layer=modal(`<h2>删除转发</h2><p class=dialog-copy>确认删除该端口转发？</p><label class=firewall-check><input id=closeFirewall type=checkbox checked>删除后同时关闭此端口</label><div class=dialog-actions><button class=ghost data-cancel>取消</button> <button class=primary data-confirm>删除</button></div>`);layer.querySelector('[data-cancel]').onclick=()=>layer.remove();layer.querySelector('[data-confirm]').onclick=async e=>{await runAction(e.currentTarget,async()=>{await api('/api/rules/delete',{method:'POST',body:JSON.stringify({lports,closeFirewall:layer.querySelector('#closeFirewall').checked}),timeout:30000});layer.remove();document.querySelector('.target-rules-layer')?.remove();await load()})}}
 function openTarget(t=null){modal(`<h2>${t?'编辑主机':'新增主机'}</h2><div class=field><label>别名</label><input id=ta value="${t?.alias||''}"></div><div class=field><label>IP 或域名</label><input id=tip value="${t?.ip||''}" placeholder="例如：192.168.1.10 或 node.example.com"></div><div class=dialog-actions><button class=ghost onclick="this.closest('.modal').remove()">取消</button><button class=primary onclick='saveTarget(this,${JSON.stringify(t)})'>保存</button></div>`)}
@@ -2557,10 +2570,14 @@ async function saveTarget(btn,old){await runAction(btn,async()=>{await api('/api
 function delTarget(t){confirmDialog('删除主机','确认删除该主机？存在转发规则时将阻止删除。',async()=>{await api('/api/targets/delete',{method:'POST',body:JSON.stringify({ip:t.ip}),timeout:30000});await load()})}
 async function savePanelTitle(btn){await runAction(btn,async()=>{await api('/api/settings',{method:'POST',body:JSON.stringify({panelTitle:document.getElementById('panelTitle').value})});await load();toast('顶部标题已保存','success')})}
 async function savePollInterval(btn){await runAction(btn,async()=>{let value=Number(document.getElementById('dashboardPollSeconds').value);if(!Number.isInteger(value)||value<2||value>300)throw new Error('首页轮询间隔必须在 2-300 秒之间');await api('/api/settings',{method:'POST',body:JSON.stringify({dashboardPollSeconds:value})});await load();toast(`首页轮询间隔已设为 ${value} 秒`,'success')})}
+async function saveIpv6Setting(input){let enabled=input.checked;input.disabled=true;try{await api('/api/settings',{method:'POST',body:JSON.stringify({ipv6Forwarding:enabled}),timeout:30000});await load();toast(`IPv6 原生转发已${enabled?'开启':'关闭'}`,'success')}catch(e){input.checked=!enabled;toast(msg(e),'error')}finally{input.disabled=false}}
+async function saveDdnsSettings(control){let enabled=document.getElementById('ddnsResolveEnabled').checked;control.disabled=true;try{await api('/api/settings',{method:'POST',body:JSON.stringify({ddnsResolveEnabled:enabled}),timeout:30000});await load();toast(`DDNS 定时解析已${enabled?'开启（每 5 分钟）':'关闭'}`,'success')}catch(e){await load();toast(msg(e),'error')}}
 async function checkOnlineUpdate(btn){await runAction(btn,async()=>{let update=await api('/api/update/check',{method:'POST',body:'{}',timeout:65000});if(!update.available){showInfo('检查更新',`当前版本 v${update.currentVersion}，已经是最新版本。`);return}confirmDialog('发现新版本',`当前版本 v${update.currentVersion}，可升级到 v${update.remoteVersion}。升级会短暂重启 Web 服务，确认现在升级？`,async()=>{let started=await api('/api/update/start',{method:'POST',body:'{}',timeout:65000});showOnlineUpdateProgress(started)})})}
 function updateStageText(status){let labels={queued:'正在启动后台升级任务...',checking:'正在核对更新源与版本...',downloading:'正在下载并校验新版脚本...',installing:`正在安装 v${status.targetVersion||''}...`,restarting:'正在重启 Web 服务，等待重新连接...',complete:'升级完成，正在刷新页面...',error:'在线升级未完成'};return status.message||labels[status.stage]||'正在处理在线升级...'}
-function applyOnlineUpdateStatus(layer,status){if(status.currentVersion)layer.dataset.current=status.currentVersion;if(status.targetVersion)layer.dataset.target=status.targetVersion;let progress=layer.querySelector('.update-progress'),stage=layer.querySelector('[data-update-stage]'),version=layer.querySelector('[data-update-version]'),hint=layer.querySelector('[data-update-hint]'),current=status.currentVersion||layer.dataset.current||'__WEB_PANEL_VERSION__',target=status.targetVersion||layer.dataset.target||'检测中';progress.classList.toggle('complete',status.state==='complete');progress.classList.toggle('error',status.state==='error');stage.textContent=updateStageText({...status,targetVersion:target});version.textContent=`v${current} → v${target}`;hint.textContent=status.state==='error'?'可关闭窗口后重试，现有转发配置不会被清除。':'升级期间请保持此页面打开，服务恢复后将自动刷新。'}
-function showOnlineUpdateProgress(initial={}){document.querySelector('.update-monitor-layer')?.remove();if(state.updateTimer)clearTimeout(state.updateTimer);state.updateMonitor=true;let layer=modal(`<h2>正在在线升级</h2><p class=dialog-copy data-update-version>正在确认版本...</p><div class=update-progress aria-hidden=true><span></span></div><p class=update-stage data-update-stage aria-live=polite>正在启动后台升级任务...</p><small class=update-hint data-update-hint>升级期间请保持此页面打开，服务恢复后将自动刷新。</small><div class=dialog-actions><button class=primary data-close>关闭</button></div>`);layer.classList.add('update-monitor-layer');layer.dataset.locked='true';layer.dataset.started=String(Date.now());layer.querySelector('.dialog').classList.add('update-dialog');layer.querySelector('[data-close]').onclick=()=>{state.updateMonitor=false;layer.remove()};applyOnlineUpdateStatus(layer,initial);pollOnlineUpdate(layer)}
+function applyOnlineUpdateStatus(layer,status){if(status.currentVersion)layer.dataset.current=status.currentVersion;if(status.targetVersion)layer.dataset.target=status.targetVersion;let progress=layer.querySelector('.update-progress'),bar=progress.querySelector('span'),percentNode=layer.querySelector('[data-update-percent]'),stage=layer.querySelector('[data-update-stage]'),version=layer.querySelector('[data-update-version]'),hint=layer.querySelector('[data-update-hint]'),current=status.currentVersion||layer.dataset.current||'__WEB_PANEL_VERSION__',target=status.targetVersion||layer.dataset.target||'检测中',percent=Math.max(0,Math.min(100,Number(status.percent??layer.dataset.percent??0)));layer.dataset.percent=String(percent);bar.style.width=`${percent}%`;percentNode.textContent=`${Math.round(percent)}%`;progress.setAttribute('aria-valuenow',String(Math.round(percent)));progress.classList.toggle('complete',status.state==='complete');progress.classList.toggle('error',status.state==='error');stage.textContent=updateStageText({...status,targetVersion:target});version.textContent=`v${current} → v${target}`;hint.textContent=status.state==='error'?'可关闭窗口后重试，现有转发配置不会被清除。':'升级期间请保持此页面打开，服务恢复后将自动刷新。'}
+function showOnlineUpdateProgress(initial={}){document.querySelector('.update-monitor-layer')?.remove();if(state.updateTimer)clearTimeout(state.updateTimer);state.updateMonitor=true;let layer=modal(`<h2>正在在线升级</h2><div class=update-progress-head><p class=dialog-copy data-update-version>正在确认版本...</p><b data-update-percent>0%</b></div><div class=update-progress role=progressbar aria-label="在线升级进度" aria-valuemin=0 aria-valuemax=100 aria-valuenow=0><span></span></div><p class=update-stage data-update-stage aria-live=polite>正在启动后台升级任务...</p><small class=update-hint data-update-hint>升级期间请保持此页面打开，服务恢复后将自动刷新。</small><div class=dialog-actions><button class=primary data-close>关闭</button></div>`);layer.classList.add('update-monitor-layer');layer.dataset.locked='true';layer.dataset.started=String(Date.now());layer.querySelector('.dialog').classList.add('update-dialog');layer.querySelector('[data-close]').onclick=()=>{state.updateMonitor=false;layer.remove()};applyOnlineUpdateStatus(layer,initial);pollOnlineUpdate(layer)}
+async function checkUpdateBadge(){if(state.updateInfo||!authToken())return;try{let update=await api('/api/update/check',{method:'POST',body:'{}',timeout:65000});state.updateInfo=update;state.updateAvailable=!!update.available;render()}catch(e){}}
+async function startAvailableUpdate(btn){await runAction(btn,async()=>{let update=state.updateInfo||await api('/api/update/check',{method:'POST',body:'{}',timeout:65000});if(!update.available){state.updateAvailable=false;render();toast('当前已经是最新版本','success');return}let started=await api('/api/update/start',{method:'POST',body:'{}',timeout:65000});showOnlineUpdateProgress(started)})}
 async function pollOnlineUpdate(layer){if(!layer?.isConnected||!state.updateMonitor)return;try{let status=await api('/api/update/status',{timeout:5000});if(!layer.isConnected)return;applyOnlineUpdateStatus(layer,status);if(status.state==='complete'&&(!status.targetVersion||status.panelVersion===status.targetVersion)){state.updateMonitor=false;state.updateTimer=setTimeout(()=>location.reload(),1100);return}if(status.state==='error'){state.updateMonitor=false;layer.dataset.locked='false';layer.querySelector('.dialog').classList.add('error');return}}catch(e){if(!layer.isConnected)return;applyOnlineUpdateStatus(layer,{state:'running',stage:'restarting',currentVersion:'__WEB_PANEL_VERSION__',targetVersion:'',message:'Web 服务正在重启，等待重新连接...'});if(Date.now()-Number(layer.dataset.started)>10*60*1000){state.updateMonitor=false;layer.dataset.locked='false';layer.querySelector('.dialog').classList.add('error');applyOnlineUpdateStatus(layer,{state:'error',stage:'error',message:'等待 Web 服务恢复超时，请稍后刷新页面检查。'});return}}state.updateTimer=setTimeout(()=>pollOnlineUpdate(layer),1500)}
 async function resumeOnlineUpdate(){if(state.updateMonitor||!authToken())return;try{let status=await api('/api/update/status',{timeout:4000});if(['queued','running'].includes(status.state))showOnlineUpdateProgress(status)}catch(e){}}
 async function exportConfig(btn){await runAction(btn,async()=>{let headers={},token=authToken();if(token)headers.Authorization='Bearer '+token;let response=await fetch('/api/config/export',{credentials:'same-origin',headers});if(!response.ok){let error=await response.json().catch(()=>({}));let e=new Error(error.error||'导出配置失败');e.status=response.status;throw e}let blob=await response.blob(),match=(response.headers.get('Content-Disposition')||'').match(/filename="([^"]+)"/),filename=match?match[1]:'nft-manager-config.nftm',url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download=filename;document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);toast('配置文件已导出','success')})}
@@ -2571,17 +2588,11 @@ function openAccount(){document.querySelector('.user-menu')?.removeAttribute('op
 async function saveAccount(btn){let layer=btn.closest('.modal'),oldPassword=layer.querySelector('#oldp').value,newUsername=layer.querySelector('#newu').value.trim(),newPassword=layer.querySelector('#newp').value,confirmPassword=layer.querySelector('#confirmp').value;if(newPassword!==confirmPassword){setModalError('两次输入的新密码不一致',layer);return}await runAction(btn,async()=>{await api('/api/account',{method:'POST',body:JSON.stringify({oldPassword,newUsername,newPassword})});layer.remove();expireSession();toast('账号已修改，请重新登录','success')})}
 async function logout(){document.querySelector('.user-menu')?.removeAttribute('open');try{await api('/api/logout',{method:'POST',body:'{}',timeout:5000})}catch(e){}finally{expireSession();toast('已退出登录','success')}}
 async function boot(){try{let publicSettings=await api('/api/public-settings');state.publicTitle=publicSettings.panelTitle||'nft-manager';document.title=state.publicTitle}catch(e){}if(authToken()){loading();load()}else login()}
-function mergeBandwidthLive(live){let previous=state.data?.bandwidth||{},history=[...(previous.history||[])];if(live.point){history=history.filter(item=>Number(item.bucketTimestamp??item.timestamp)!==Number(live.point.bucketTimestamp));history.push(live.point);history.sort((a,b)=>Number(a.timestamp)-Number(b.timestamp))}state.data.bandwidth={...previous,...live,history}}
-async function pollBandwidthLive(){if(!state.data||!authToken()||state.view!=='dash'||document.hidden||state.bandwidthLiveBusy)return;state.bandwidthLiveBusy=true;try{let live=await api('/api/bandwidth/live',{timeout:4000});mergeBandwidthLive(live);let download=document.getElementById('bandwidthLiveDownload'),upload=document.getElementById('bandwidthLiveUpload'),networkInterface=document.getElementById('bandwidthLiveInterface'),chart=document.getElementById('bandwidthLiveChart');if(download)download.textContent=`下载 ${fmtBandwidth(live.downloadMbps)}`;if(upload)upload.textContent=`上传 ${fmtBandwidth(live.uploadMbps)}`;if(networkInterface)networkInterface.textContent=live.available?live.interface:'未检测到出口网卡';if(chart)chart.innerHTML=bandwidthChart()}catch(e){if(e.status===401)expireSession()}finally{state.bandwidthLiveBusy=false}}
-function syncBandwidthLive(){let active=!!(state.data&&authToken()&&state.view==='dash'&&!document.hidden);if(!active){if(state.bandwidthLiveTimer)clearInterval(state.bandwidthLiveTimer);state.bandwidthLiveTimer=null;return}if(state.bandwidthLiveTimer)return;pollBandwidthLive();state.bandwidthLiveTimer=setInterval(pollBandwidthLive,1000)}
-function applyRuleRates(payload){state.ruleRates=payload?.rates||{};if(!state.data)return;state.data.rules.forEach(r=>{let rate=ruleRate(r);if(rate&&typeof rate.active==='boolean')r.active=rate.active});document.querySelectorAll('[data-rule-rate]').forEach(node=>{let rule=state.data.rules.find(r=>r.lport===Number(node.dataset.ruleRate));if(rule)node.innerHTML=liveRateMarkup(rule)});document.querySelectorAll('[data-rule-status]').forEach(node=>{let rule=state.data.rules.find(r=>r.lport===Number(node.dataset.ruleStatus));if(rule)node.innerHTML=policyBadge(rule,ruleIsActive(rule))})}
-async function pollRuleRates(){if(!state.data||!authToken()||!['dash','rules'].includes(state.view)||document.hidden||state.ruleRateBusy)return;state.ruleRateBusy=true;try{applyRuleRates(await api('/api/rules/rates',{timeout:4000}))}catch(e){if(e.status===401)expireSession()}finally{state.ruleRateBusy=false}}
-function syncRuleRates(){let active=!!(state.data&&authToken()&&['dash','rules'].includes(state.view)&&!document.hidden);if(!active){if(state.ruleRateTimer)clearInterval(state.ruleRateTimer);state.ruleRateTimer=null;return}if(state.ruleRateTimer)return;pollRuleRates();state.ruleRateTimer=setInterval(pollRuleRates,1000)}
 async function pollDashboard(){if(!state.data||!authToken()||state.view!=='dash'||document.hidden||state.dashboardPollBusy)return;state.dashboardPollBusy=true;try{await load()}finally{state.dashboardPollBusy=false}}
 function syncDashboardPoll(){let seconds=Math.min(300,Math.max(2,Number(state.data?.settings?.dashboardPollSeconds||10)));if(state.dashboardPollTimer&&state.dashboardPollSeconds===seconds)return;if(state.dashboardPollTimer)clearInterval(state.dashboardPollTimer);state.dashboardPollSeconds=seconds;state.dashboardPollTimer=setInterval(pollDashboard,seconds*1000)}
 boot();
 document.addEventListener('click',event=>{let menu=document.querySelector('.user-menu[open]');if(menu&&!menu.contains(event.target))menu.removeAttribute('open')});
-document.addEventListener('visibilitychange',()=>{syncBandwidthLive();syncRuleRates();if(!document.hidden)pollDashboard()});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)pollDashboard()});
 </script></body></html>"""
 
 
@@ -2635,16 +2646,6 @@ class Handler(BaseHTTPRequestHandler):
             if not self.require():
                 return
             self.send_json(dashboard())
-            return
-        if path == "/api/bandwidth/live":
-            if not self.require():
-                return
-            self.send_json(bandwidth_snapshot(persist=False, include_history=False))
-            return
-        if path == "/api/rules/rates":
-            if not self.require():
-                return
-            self.send_json(rule_rate_snapshot())
             return
         if path == "/api/update/status":
             if not self.require():
@@ -2704,7 +2705,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/password":
                 set_password(data.get("oldPassword", ""), data.get("newPassword", ""))
             elif path == "/api/settings":
-                save_settings(data)
+                with CONFIG_LOCK:
+                    save_settings(data)
             elif path == "/api/update/check":
                 self.send_json(check_online_update())
                 return
@@ -2723,7 +2725,7 @@ class Handler(BaseHTTPRequestHandler):
                 ip = normalize_host(data.get("ip", ""))
                 old = normalize_host(data.get("oldIp", ""))
                 if not alias or not ip:
-                    raise ValueError("主机别名无效，或主机不是有效的 IPv4 地址/域名")
+                    raise ValueError("主机别名无效，或主机不是有效的 IPv4、IPv6 地址/域名")
                 others = [t for t in targets if t["ip"] != old]
                 if any(t["ip"] == ip for t in others):
                     raise ValueError("目标主机已存在")
@@ -2752,13 +2754,17 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("该主机仍有转发规则，请先删除规则")
                 write_targets([t for t in read_targets() if t["ip"] != ip])
             elif path == "/api/rules/add":
-                add_rules(data)
+                with CONFIG_LOCK:
+                    add_rules(data)
             elif path == "/api/rules/update":
-                update_rule(data)
+                with CONFIG_LOCK:
+                    update_rule(data)
             elif path == "/api/rules/delete":
-                delete_rules(data)
+                with CONFIG_LOCK:
+                    delete_rules(data)
             elif path == "/api/rules/toggle":
-                toggle_rule(data)
+                with CONFIG_LOCK:
+                    toggle_rule(data)
             elif path == "/api/rules/reset-period":
                 reset_rule_period(data)
             elif path == "/api/rules/connectivity":
@@ -2779,24 +2785,37 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def traffic_sampler_loop():
-    ticks = 0
     while True:
-        time.sleep(BANDWIDTH_SAMPLE_INTERVAL)
+        time.sleep(RULE_COUNTER_SAMPLE_INTERVAL)
         try:
-            bandwidth_snapshot(persist=True, include_history=False)
+            counters, _ = nft_counters()
+            enforce_rule_policies(counters=counters)
         except Exception:
             pass
-        ticks += 1
-        if ticks % max(1, RULE_COUNTER_SAMPLE_INTERVAL // BANDWIDTH_SAMPLE_INTERVAL) == 0:
+
+
+def ddns_resolver_loop():
+    while True:
+        settings = read_settings()
+        if settings.get("ddnsResolveEnabled", DEFAULT_DDNS_RESOLVE_ENABLED):
             try:
-                counters, _ = nft_counters()
-                enforce_rule_policies(counters=counters)
-            except Exception:
-                pass
+                if refresh_domain_rules():
+                    print("nft-manager: DDNS 地址变化，转发规则已自动重载")
+            except Exception as e:
+                print(f"nft-manager: DDNS 定时解析失败，已保留当前规则：{e}")
+        DDNS_WAKE_EVENT.wait(timeout=DDNS_RESOLVE_INTERVAL)
+        DDNS_WAKE_EVENT.clear()
 
 
 if __name__ == "__main__":
     ensure_auth()
+    try:
+        apply_ipv6_forwarding_setting(read_settings().get("ipv6Forwarding", DEFAULT_IPV6_FORWARDING))
+    except Exception as e:
+        print(f"nft-manager: IPv6 转发状态初始化失败：{e}")
+    if "--rewrite-rules" in sys.argv:
+        write_rules(parse_rules())
+        raise SystemExit(0)
     if "--snapshot-traffic" in sys.argv:
         nft_counters()
         raise SystemExit(0)
@@ -2813,10 +2832,12 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if "--firewall-add-forward" in sys.argv:
         index = sys.argv.index("--firewall-add-forward")
-        ports = sys.argv[index + 1:]
+        port = sys.argv[index + 1] if len(sys.argv) > index + 1 else ""
+        protocol = sys.argv[index + 2] if len(sys.argv) > index + 2 else "tcp+udp"
+        ports = [port] if port else []
         if not ports:
             raise ValueError("缺少转发端口")
-        add_forward_firewall_ports(ports)
+        add_forward_firewall_ports(ports, protocol)
         raise SystemExit(0)
     if "--firewall-delete" in sys.argv:
         index = sys.argv.index("--firewall-delete")
@@ -2862,10 +2883,7 @@ if __name__ == "__main__":
         enforce_rule_policies(counters=counters)
     except Exception as e:
         print(f"nft-manager: 流量统计初始化失败，Web 面板继续启动：{e}")
-    try:
-        bandwidth_snapshot(persist=True, include_history=False)
-    except Exception as e:
-        print(f"nft-manager: 带宽统计初始化失败，Web 面板继续启动：{e}")
     threading.Thread(target=traffic_sampler_loop, daemon=True).start()
+    threading.Thread(target=ddns_resolver_loop, daemon=True).start()
     print(f"nft-manager web listening on {HOST}:{PORT}")
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
