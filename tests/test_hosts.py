@@ -8,10 +8,6 @@ class HostValidationTests(unittest.TestCase):
         self.assertEqual(panel.normalize_host(" 192.168.1.10 "), "192.168.1.10")
         self.assertEqual(panel.normalize_host("http://192.168.1.10"), "192.168.1.10")
 
-    def test_accepts_and_normalizes_ipv6(self):
-        self.assertEqual(panel.normalize_host("2001:0db8::1"), "2001:db8::1")
-        self.assertEqual(panel.normalize_host("http://[2001:db8::2]/"), "2001:db8::2")
-
     def test_accepts_primary_and_multilevel_domains(self):
         self.assertEqual(panel.normalize_host("Example.COM"), "example.com")
         self.assertEqual(panel.normalize_host("https://node.hk.example.com/"), "node.hk.example.com")
@@ -48,6 +44,12 @@ class HostValidationTests(unittest.TestCase):
             "mode": "same",
         })
         self.assertEqual(rules[0]["ip"], "node.example.com")
+
+    def test_live_speed_polling_is_not_exposed(self):
+        self.assertNotIn("/api/bandwidth/live", panel.HTML)
+        self.assertNotIn("/api/rules/rates", panel.HTML)
+        self.assertNotIn("syncBandwidthLive", panel.HTML)
+        self.assertNotIn("syncRuleRates", panel.HTML)
 
 
 if __name__ == "__main__":

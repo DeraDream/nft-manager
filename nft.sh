@@ -5,8 +5,8 @@
 #
 
 # ============== 常量定义 ==============
-SCRIPT_VERSION="3.47"
-WEB_PANEL_VERSION="3.47"
+SCRIPT_VERSION="3.48"
+WEB_PANEL_VERSION="3.48"
 CONF_DIR="/etc/nftables.d"
 CONF_FILE="${CONF_DIR}/port-forward.conf"
 TARGETS_FILE="${CONF_DIR}/targets.conf"
@@ -245,7 +245,7 @@ dest_still_used() {
     local check_ip="$1" check_dport="$2" exclude_lport="$3"
     local rule lport dip dport alias
     for rule in "${RULES[@]}"; do
-        IFS='|' read -r lport dip dport alias protocol <<< "$rule"
+        IFS='|' read -r lport dip dport alias <<< "$rule"
         # 跳过正在删除的那条
         [[ "$lport" == "$exclude_lport" ]] && continue
         # 如果其他规则也指向同一 dest_ip:dport，返回 true
@@ -409,7 +409,7 @@ manager_firewall_sync() {
 
 manager_firewall_add_forward() {
     # 与 Web 新增转发共用专用入口，确保写入转发端口记录并立即重载防火墙。
-    manager_firewall_call --firewall-add-forward "$1" "${2:-tcp+udp}"
+    manager_firewall_call --firewall-add-forward "$1"
 }
 
 manager_firewall_remove_forward() {
@@ -575,7 +575,7 @@ NFTCONF
 }
 
 # ============== 写出配置文件（基于当前 RULES 数组） ==============
-# RULES 数组格式: "本机端口|目标IP|目标端口|转发别名|协议"
+# RULES 数组格式: "本机端口|目标IP|目标端口|转发别名"
 declare -a RULES=()
 declare -a TARGETS=()
 
@@ -763,17 +763,15 @@ load_rules() {
         return
     fi
     if grep -qE '^[[:space:]]*#[[:space:]]*META_RULE\|' "${CONF_FILE}" 2>/dev/null; then
-        local line lport dip dport alias _group _desc _stats _enabled protocol
+        local line lport dip dport alias _group _desc
         while IFS= read -r line; do
             [[ "$line" =~ ^[[:space:]]*#[[:space:]]*META_RULE\| ]] || continue
             line="${line#*META_RULE|}"
-            IFS='|' read -r lport dip dport alias _group _desc _stats _enabled protocol <<< "$line"
+            IFS='|' read -r lport dip dport alias _group _desc <<< "$line"
             dip=$(normalize_host "$dip" || true)
             if validate_port "$lport" && [[ -n "$dip" ]] && validate_port "$dport"; then
                 alias=$(clean_label "$alias")
-                protocol="${protocol:-tcp+udp}"
-                [[ "$protocol" == "tcp" || "$protocol" == "udp" || "$protocol" == "tcp+udp" ]] || protocol="tcp+udp"
-                RULES+=("${lport}|${dip}|${dport}|${alias}|${protocol}")
+                RULES+=("${lport}|${dip}|${dport}|${alias}")
             fi
         done < "${CONF_FILE}"
         return
@@ -785,7 +783,7 @@ load_rules() {
         if [[ "$line" =~ tcp\ dport\ ([0-9]+)\ dnat\ to\ ([A-Za-z0-9.-]+):([0-9]+) ]]; then
             local legacy_host
             legacy_host=$(normalize_host "${BASH_REMATCH[2]}" || true)
-            [[ -n "$legacy_host" ]] && RULES+=("${BASH_REMATCH[1]}|${legacy_host}|${BASH_REMATCH[3]}||tcp+udp")
+            [[ -n "$legacy_host" ]] && RULES+=("${BASH_REMATCH[1]}|${legacy_host}|${BASH_REMATCH[3]}|")
         fi
     done < "${CONF_FILE}"
 }
@@ -802,10 +800,10 @@ write_conf_file() {
     # 先写入临时文件，成功后原子替换，避免写到一半断电导致配置损坏
     local tmp_file="${CONF_FILE}.tmp.$$"
 
-    local rule lport dip dport alias protocol
+    local rule lport dip dport alias
     for rule in "${RULES[@]}"; do
-        IFS='|' read -r lport dip dport alias protocol <<< "$rule"
-        if ! validate_port "$lport" || ! validate_host "$dip" || ! validate_port "$dport" || [[ "$protocol" != "tcp" && "$protocol" != "udp" && "$protocol" != "tcp+udp" ]]; then
+        IFS='|' read -r lport dip dport alias <<< "$rule"
+        if ! validate_port "$lport" || ! validate_host "$dip" || ! validate_port "$dport"; then
             err "转发规则包含无效的端口或目标主机，已拒绝写入配置。"
             return 1
         fi
@@ -826,15 +824,15 @@ table ip ${TABLE_NAME} {
 EOF
 
     for rule in "${RULES[@]}"; do
-        IFS='|' read -r lport dip dport alias protocol <<< "$rule"
+        IFS='|' read -r lport dip dport alias <<< "$rule"
         alias=$(clean_label "$alias")
         cat >> "${tmp_file}" <<EOF
 
-        # META_RULE|${lport}|${dip}|${dport}|${alias}|||total|1|${protocol}
+        # META_RULE|${lport}|${dip}|${dport}|${alias}|||total|1
         # 转发: 本机:${lport} -> ${dip}:${dport}${alias:+ (${alias})}
+        tcp dport ${lport} counter dnat to ${dip}:${dport}
+        udp dport ${lport} counter dnat to ${dip}:${dport}
 EOF
-        [[ "$protocol" == "tcp" || "$protocol" == "tcp+udp" ]] && echo "        tcp dport ${lport} counter dnat to ${dip}:${dport}" >> "${tmp_file}"
-        [[ "$protocol" == "udp" || "$protocol" == "tcp+udp" ]] && echo "        udp dport ${lport} counter dnat to ${dip}:${dport}" >> "${tmp_file}"
     done
 
     cat >> "${tmp_file}" <<EOF
@@ -846,13 +844,13 @@ EOF
 EOF
 
     for rule in "${RULES[@]}"; do
-        IFS='|' read -r lport dip dport alias protocol <<< "$rule"
+        IFS='|' read -r lport dip dport alias <<< "$rule"
         cat >> "${tmp_file}" <<EOF
 
         # 回源: 发往 ${dip}:${dport} 的已 DNAT 流量, SNAT 为本机 IP
+        ip daddr ${dip} tcp dport ${dport} ct status dnat snat to \$LOCAL_IP
+        ip daddr ${dip} udp dport ${dport} ct status dnat snat to \$LOCAL_IP
 EOF
-        [[ "$protocol" == "tcp" || "$protocol" == "tcp+udp" ]] && echo "        ip daddr ${dip} tcp dport ${dport} ct status dnat snat to \$LOCAL_IP" >> "${tmp_file}"
-        [[ "$protocol" == "udp" || "$protocol" == "tcp+udp" ]] && echo "        ip daddr ${dip} udp dport ${dport} ct status dnat snat to \$LOCAL_IP" >> "${tmp_file}"
     done
 
     cat >> "${tmp_file}" <<EOF
@@ -864,18 +862,14 @@ EOF
 EOF
 
     for rule in "${RULES[@]}"; do
-        IFS='|' read -r lport dip dport alias protocol <<< "$rule"
+        IFS='|' read -r lport dip dport alias <<< "$rule"
         cat >> "${tmp_file}" <<EOF
 
+        ct original protocol tcp ct original proto-dst ${lport} ip daddr ${dip} tcp dport ${dport} ct status dnat counter comment "META_COUNTER_UPLOAD|${lport}|${dip}|${dport}"
+        ct original protocol udp ct original proto-dst ${lport} ip daddr ${dip} udp dport ${dport} ct status dnat counter comment "META_COUNTER_UPLOAD|${lport}|${dip}|${dport}"
+        ct original protocol tcp ct original proto-dst ${lport} ip saddr ${dip} tcp sport ${dport} ct status dnat counter comment "META_COUNTER_DOWNLOAD|${lport}|${dip}|${dport}"
+        ct original protocol udp ct original proto-dst ${lport} ip saddr ${dip} udp sport ${dport} ct status dnat counter comment "META_COUNTER_DOWNLOAD|${lport}|${dip}|${dport}"
 EOF
-        if [[ "$protocol" == "tcp" || "$protocol" == "tcp+udp" ]]; then
-            echo "        ct original protocol tcp ct original proto-dst ${lport} ip daddr ${dip} tcp dport ${dport} ct status dnat counter comment \"META_COUNTER_UPLOAD|${lport}|${dip}|${dport}\"" >> "${tmp_file}"
-            echo "        ct original protocol tcp ct original proto-dst ${lport} ip saddr ${dip} tcp sport ${dport} ct status dnat counter comment \"META_COUNTER_DOWNLOAD|${lport}|${dip}|${dport}\"" >> "${tmp_file}"
-        fi
-        if [[ "$protocol" == "udp" || "$protocol" == "tcp+udp" ]]; then
-            echo "        ct original protocol udp ct original proto-dst ${lport} ip daddr ${dip} udp dport ${dport} ct status dnat counter comment \"META_COUNTER_UPLOAD|${lport}|${dip}|${dport}\"" >> "${tmp_file}"
-            echo "        ct original protocol udp ct original proto-dst ${lport} ip saddr ${dip} udp sport ${dport} ct status dnat counter comment \"META_COUNTER_DOWNLOAD|${lport}|${dip}|${dport}\"" >> "${tmp_file}"
-        fi
     done
 
     cat >> "${tmp_file}" <<EOF
@@ -908,12 +902,6 @@ EOF
         rm -f "${tmp_file}" 2>/dev/null || true
         return 1
     }
-    # 已安装 Web 后由统一规则生成器补齐原生 IPv6 表；不可用时保留上面的 IPv4 配置。
-    if command -v python3 &>/dev/null && [[ -f "${WEB_PANEL_FILE}" ]] && grep -q -- '--rewrite-rules' "${WEB_PANEL_FILE}" 2>/dev/null; then
-        if ! NFT_MANAGER_CONF_DIR="${CONF_DIR}" python3 "${WEB_PANEL_FILE}" --rewrite-rules; then
-            warn "IPv6 规则同步失败，已保留可用的 IPv4 转发配置。"
-        fi
-    fi
 }
 
 # ============== 重新加载规则 ==============
@@ -925,22 +913,8 @@ snapshot_traffic() {
 
 reload_rules() {
     snapshot_traffic
-    local old_tables old_port protocol
-    old_tables="$(
-        "$NFT_BIN" list table ip "${TABLE_NAME}" 2>/dev/null || true
-        "$NFT_BIN" list table ip6 "${TABLE_NAME}" 2>/dev/null || true
-    )"
+    "$NFT_BIN" flush table ip "${TABLE_NAME}" 2>/dev/null || true
     "$NFT_BIN" delete table ip "${TABLE_NAME}" 2>/dev/null || true
-    "$NFT_BIN" delete table ip6 "${TABLE_NAME}" 2>/dev/null || true
-    "$NFT_BIN" delete table inet "${TABLE_NAME}" 2>/dev/null || true
-    if command -v conntrack &>/dev/null; then
-        while read -r old_port; do
-            [[ -n "$old_port" ]] || continue
-            for protocol in tcp udp; do
-                conntrack -D -p "$protocol" --orig-port-dst "$old_port" >/dev/null 2>&1 || true
-            done
-        done < <(grep -oE 'original proto-dst [0-9]+' <<< "$old_tables" | awk '{print $3}' | sort -un)
-    fi
     if ! "$NFT_BIN" -f "${CONF_FILE}"; then
         err "加载配置文件失败，请检查 ${CONF_FILE}"
         return 1
@@ -1249,23 +1223,22 @@ check_update_status() {
 }
 
 write_web_update_status() {
-    local state="$1" stage="$2" message="$3" current_version="${4:-$SCRIPT_VERSION}" percent="${5:-0}"
+    local state="$1" stage="$2" message="$3" current_version="${4:-$SCRIPT_VERSION}"
     [[ -n "${WEB_UPDATE_STATUS_FILE:-}" ]] || return 0
     mkdir -p "$(dirname "$WEB_UPDATE_STATUS_FILE")" 2>/dev/null || return 1
-    python3 - "$WEB_UPDATE_STATUS_FILE" "$state" "$stage" "$message" "$current_version" "${WEB_UPDATE_TARGET_VERSION:-}" "$percent" <<'PY'
+    python3 - "$WEB_UPDATE_STATUS_FILE" "$state" "$stage" "$message" "$current_version" "${WEB_UPDATE_TARGET_VERSION:-}" <<'PY'
 import json
 import os
 import sys
 import time
 
-path, state, stage, message, current_version, target_version, percent = sys.argv[1:]
+path, state, stage, message, current_version, target_version = sys.argv[1:]
 payload = {
     "state": state,
     "stage": stage,
     "message": message,
     "currentVersion": current_version,
     "targetVersion": target_version,
-    "percent": max(0, min(100, int(percent))),
     "updatedAt": int(time.time()),
 }
 temp = f"{path}.tmp.{os.getpid()}"
@@ -1278,7 +1251,7 @@ PY
 
 web_update_progress() {
     [[ -n "${NFT_MANAGER_WEB_UPDATE:-}" ]] || return 0
-    write_web_update_status "running" "$1" "$2" "${3:-$SCRIPT_VERSION}" "${4:-0}" || true
+    write_web_update_status "running" "$1" "$2" "${3:-$SCRIPT_VERSION}" || true
 }
 
 web_update_check_output() {
@@ -1295,20 +1268,20 @@ do_web_update() {
     check_root
     export NFT_MANAGER_WEB_UPDATE=1
     WEB_UPDATE_TARGET_VERSION="${1:-}"
-    write_web_update_status "running" "checking" "正在核对更新源与版本..." "$SCRIPT_VERSION" 5 || return 1
+    write_web_update_status "running" "checking" "正在核对更新源与版本..." || return 1
     if do_update; then
-        write_web_update_status "complete" "complete" "升级完成，Web 服务已恢复。" "${WEB_UPDATE_TARGET_VERSION:-$SCRIPT_VERSION}" 100 || true
+        write_web_update_status "complete" "complete" "升级完成，Web 服务已恢复。" "${WEB_UPDATE_TARGET_VERSION:-$SCRIPT_VERSION}" || true
         return 0
     else
         local code=$?
-        write_web_update_status "error" "error" "在线升级未完成，请检查更新源或系统服务日志。" "$SCRIPT_VERSION" 100 || true
+        write_web_update_status "error" "error" "在线升级未完成，请检查更新源或系统服务日志。" "$SCRIPT_VERSION" || true
         return "$code"
     fi
 }
 
 do_update() {
     echo ""
-    web_update_progress "checking" "正在核对更新源与版本..." "$SCRIPT_VERSION" 8
+    web_update_progress "checking" "正在核对更新源与版本..."
     UPDATE_URL=$(load_update_url)
     if [[ -z "$UPDATE_URL" ]]; then
         warn "未配置更新源，无法在线更新。"
@@ -1325,7 +1298,7 @@ do_update() {
         UPDATE_CACHE_FILE=""
     else
         clear_update_cache
-        web_update_progress "downloading" "正在下载并校验新版脚本..." "$SCRIPT_VERSION" 28
+        web_update_progress "downloading" "正在下载并校验新版脚本..."
         tmp_file=$(mktemp 2>/dev/null || echo "/tmp/nft-forward-update.$$") || true
         if ! download_update_script "$tmp_file" 30 2; then
             rm -f "$tmp_file" 2>/dev/null || true
@@ -1355,7 +1328,7 @@ do_update() {
         UPDATE_AVAILABLE=true
         UPDATE_STATUS_TEXT="可升级到 v${remote_version}"
         WEB_UPDATE_TARGET_VERSION="$remote_version"
-        web_update_progress "installing" "正在安装 v${remote_version}..." "$SCRIPT_VERSION" 62
+        web_update_progress "installing" "正在安装 v${remote_version}..."
         info "发现新版本: v${remote_version}"
     elif [[ "$remote_version" == "$SCRIPT_VERSION" ]]; then
         UPDATE_AVAILABLE=false
@@ -1395,7 +1368,7 @@ do_update() {
 exec "${SCRIPT_INSTALL_FILE}" "\$@"
 EOF
         chmod +x "${GLOBAL_CMD}" 2>/dev/null || true
-        web_update_progress "restarting" "正在同步 Web 面板并重启服务..." "$SCRIPT_VERSION" 88
+        web_update_progress "restarting" "正在同步 Web 面板并重启服务..."
         if ! NFT_MANAGER_WEB_PANEL_URL="$(load_web_panel_url)" "${SCRIPT_INSTALL_FILE}" --post-update; then
             err "运行时同步未完整完成，请检查服务状态后重试更新。"
             return 1
@@ -1692,7 +1665,7 @@ EOF
         web_firewall_open
         info "已安装并启用 Web 面板服务: ${WEB_SERVICE_NAME}"
         info "Web 面板地址: http://$(get_local_ip):${WEB_PORT}"
-        info "默认账号/密码: admin / 344817"
+        info "默认账号/密码: admin / admin"
         log_action "安装并启用 Web 面板服务 ${WEB_SERVICE_NAME}"
     else
         warn "Web 面板服务启用失败，请手动执行: systemctl enable ${WEB_SERVICE_NAME} && systemctl restart ${WEB_SERVICE_NAME}"
@@ -2141,7 +2114,7 @@ do_uninstall_manager() {
     rm -f "${FIREWALL_CONF}" "${FIREWALL_PORTS_FILE}" "${FIREWALL_SSH_PORT_FILE}" 2>/dev/null || true
     rm -f "${UPDATE_URL_FILE}" 2>/dev/null || true
     rm -f "${WEB_AUTH_FILE}" 2>/dev/null || true
-    rm -f "${CONF_DIR}/web-stats.json" "${CONF_DIR}/web-history.json" "${CONF_DIR}/web-settings.json" "${CONF_DIR}/rule-policies.json" "${WEB_UPDATE_STATUS_FILE}" "${CONF_DIR}/.web-stats.lock" 2>/dev/null || true
+    rm -f "${CONF_DIR}/web-stats.json" "${CONF_DIR}/web-history.json" "${CONF_DIR}/web-bandwidth.db" "${CONF_DIR}/web-bandwidth.db-wal" "${CONF_DIR}/web-bandwidth.db-shm" "${CONF_DIR}/web-settings.json" "${CONF_DIR}/rule-policies.json" "${WEB_UPDATE_STATUS_FILE}" "${CONF_DIR}/.web-stats.lock" 2>/dev/null || true
     rm -f "${CONF_DIR}"/*.conf.bak.* 2>/dev/null || true
     rm -rf "${CONF_DIR}/backups" 2>/dev/null || true
     rmdir "${CONF_DIR}" 2>/dev/null || true
@@ -2302,7 +2275,7 @@ do_diagnose() {
         if [[ "$test_conn" =~ ^[Yy]$ ]]; then
             local rule lport dip dport alias
             for rule in "${RULES[@]}"; do
-                IFS='|' read -r lport dip dport alias protocol <<< "$rule"
+                IFS='|' read -r lport dip dport alias <<< "$rule"
                 printf "  测试 %s:%s (TCP) ... " "$dip" "$dport"
                 if timeout 3 bash -c ">/dev/tcp/${dip}/${dport}" 2>/dev/null; then
                     printf "\033[32m通\033[0m\n"
@@ -2645,9 +2618,9 @@ do_list() {
     fi
 
     local -a group_ips=()
-    local rule lport dip dport alias protocol ip exists
+    local rule lport dip dport alias ip exists
     for rule in "${RULES[@]}"; do
-        IFS='|' read -r lport dip dport alias protocol <<< "$rule"
+        IFS='|' read -r lport dip dport alias <<< "$rule"
         exists=false
         for ip in "${group_ips[@]}"; do
             [[ "$ip" == "$dip" ]] && exists=true && break
@@ -2662,11 +2635,11 @@ do_list() {
         echo "────────────────────────────────────────────────────────────"
         local idx=1
         for rule in "${RULES[@]}"; do
-            IFS='|' read -r lport dip dport alias protocol <<< "$rule"
+            IFS='|' read -r lport dip dport alias <<< "$rule"
             [[ "$dip" == "$ip" ]] || continue
             [[ -n "$alias" ]] || alias="-"
             printf "%-6s %-10s %-10s %-10s %-24s\n" \
-                "$idx" "$protocol" "$lport" "$dport" "$alias"
+                "$idx" "tcp+udp" "$lport" "$dport" "$alias"
             ((idx++))
         done
     done
@@ -2711,18 +2684,10 @@ do_add() {
         err "端口无效，请输入 1-65535 之间的数字。"
     done
 
-    local protocol
-    while true; do
-        read -rp "请选择转发协议 [tcp/udp/tcp+udp，默认 tcp+udp]: " protocol
-        protocol="${protocol:-tcp+udp}"
-        [[ "$protocol" == "tcp" || "$protocol" == "udp" || "$protocol" == "tcp+udp" ]] && break
-        err "协议无效，仅支持 tcp、udp 或 tcp+udp。"
-    done
-
     # 检查端口是否已有转发规则
     local rule rp _dip _dport _alias
     for rule in "${RULES[@]}"; do
-        IFS='|' read -r rp _dip _dport _alias _protocol <<< "$rule"
+        IFS='|' read -r rp _dip _dport _alias <<< "$rule"
         if [[ "$rp" == "$lport" ]]; then
             err "本机端口 ${lport} 已存在转发规则，请先删除后再添加。"
             return
@@ -2757,7 +2722,7 @@ do_add() {
     echo ""
     echo "即将添加转发规则:"
     echo "  目标主机: $(target_display "$dip")"
-    echo "  入口端口: 本机 ${lport} (${protocol})"
+    echo "  入口端口: 本机 ${lport} (tcp+udp)"
     echo "  出口端口: 目标 ${dport}"
     if [[ -n "$rule_alias" ]]; then
         echo "  转发别名: ${rule_alias}"
@@ -2777,7 +2742,7 @@ do_add() {
 
     # 写入
     local -a old_rules=("${RULES[@]}")
-    RULES+=("${lport}|${dip}|${dport}|${rule_alias}|${protocol}")
+    RULES+=("${lport}|${dip}|${dport}|${rule_alias}")
     if ! write_conf_file; then
         RULES=("${old_rules[@]}")
         write_conf_file >/dev/null 2>&1 || true
@@ -2785,7 +2750,7 @@ do_add() {
     fi
 
     if reload_rules; then
-        if [[ "$open_firewall" == "true" ]] && ! manager_firewall_add_forward "$lport" "$protocol"; then
+        if [[ "$open_firewall" == "true" ]] && ! manager_firewall_add_forward "$lport"; then
             err "防火墙端口开放失败，已回滚本次新增。"
             RULES=("${old_rules[@]}")
             write_conf_file >/dev/null 2>&1 || true
@@ -2824,7 +2789,7 @@ do_delete() {
     local -a group_ips=()
     local rule lport dip dport alias ip exists
     for rule in "${RULES[@]}"; do
-        IFS='|' read -r lport dip dport alias protocol <<< "$rule"
+        IFS='|' read -r lport dip dport alias <<< "$rule"
         exists=false
         for ip in "${group_ips[@]}"; do
             [[ "$ip" == "$dip" ]] && exists=true && break
@@ -2840,7 +2805,7 @@ do_delete() {
         ip="${group_ips[$idx]}"
         count=0
         for rule in "${RULES[@]}"; do
-            IFS='|' read -r lport dip dport alias protocol <<< "$rule"
+            IFS='|' read -r lport dip dport alias <<< "$rule"
             [[ "$dip" == "$ip" ]] && ((count++))
         done
         printf "%-6s %-32s %-8s\n" "$((idx + 1))" "$(target_display "$ip")" "$count"
@@ -2869,12 +2834,12 @@ do_delete() {
     local display_idx=1
     for idx in "${!RULES[@]}"; do
         rule="${RULES[$idx]}"
-        IFS='|' read -r lport dip dport alias protocol <<< "$rule"
+        IFS='|' read -r lport dip dport alias <<< "$rule"
         [[ "$dip" == "$selected_ip" ]] || continue
         match_indexes+=("$idx")
         [[ -n "$alias" ]] || alias="-"
         printf "%-6s %-10s %-10s %-10s %-24s\n" \
-            "$display_idx" "$protocol" "$lport" "$dport" "$alias"
+            "$display_idx" "tcp+udp" "$lport" "$dport" "$alias"
         ((display_idx++))
     done
     echo ""
@@ -2892,11 +2857,11 @@ do_delete() {
 
     local rule_index="${match_indexes[$((rule_choice - 1))]}"
     local target="${RULES[$rule_index]}"
-    IFS='|' read -r lport dip dport alias protocol <<< "$target"
+    IFS='|' read -r lport dip dport alias <<< "$target"
 
     echo "即将删除转发规则:"
     echo "  目标主机: $(target_display "$dip")"
-    echo "  入口端口: 本机 ${lport} (${protocol})"
+    echo "  入口端口: 本机 ${lport} (tcp+udp)"
     echo "  出口端口: 目标 ${dport}"
     if [[ -n "$alias" ]]; then
         echo "  转发别名: ${alias}"
@@ -2971,7 +2936,7 @@ do_clear_all() {
     if reload_rules; then
         local rule lport dip dport alias
         for rule in "${old_rules[@]}"; do
-            IFS='|' read -r lport dip dport alias protocol <<< "$rule"
+            IFS='|' read -r lport dip dport alias <<< "$rule"
             if ! manager_firewall_remove_forward "$lport"; then
                 warn "端口 ${lport} 的防火墙放行未能自动关闭，请到【防火墙端口管理】处理。"
             fi
