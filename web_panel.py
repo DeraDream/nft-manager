@@ -59,7 +59,7 @@ MAX_BATCH_RULES = int(os.environ.get("NFT_MANAGER_MAX_BATCH", "1000"))
 MAX_CONFIG_BYTES = 5 * 1024 * 1024
 MAX_CONFIG_RULES = 10000
 SESSION_MAX_AGE = 86400
-WEB_PANEL_VERSION = "3.49"
+WEB_PANEL_VERSION = "3.50"
 MANAGER_SCRIPT = os.environ.get("NFT_MANAGER_SCRIPT", "/opt/nft-manager/nft.sh")
 FIREWALL_LOCK = threading.Lock()
 STATS_LOCK = threading.Lock()
@@ -2323,7 +2323,7 @@ def dashboard(username=None):
         })
     user = current_user(username) or {}
     limit = int(user.get("trafficLimit", 0) or 0)
-    return {"username": username, "role": user.get("role", "admin"), "user": user, "targets": targets, "rules": enriched, "history": history, "settings": read_settings(), "firewall": {"ports": read_firewall_ports(), "baselinePorts": [item["port"] for item in firewall_baseline_ports()], "enabled": os.path.exists(FIREWALL_CONF)}, "stats": {"totalBytes": total_bytes, "ruleCount": len(rules), "targetCount": len(targets), "activeCount": active, "localIp": local_ip(), "port": PORT, "ruleLimit": int(user.get("ruleLimit", 0) or 0), "trafficLimit": limit, "trafficRemaining": max(0, limit - total_bytes) if limit else 0}}
+    return {"username": username, "role": user.get("role", "admin"), "user": user, "targets": targets, "rules": enriched, "history": history, "settings": read_settings(), "firewall": {"ports": read_firewall_ports(), "baselinePorts": [item["port"] for item in firewall_baseline_ports()], "enabled": os.path.exists(FIREWALL_CONF)} if user.get("role") == "admin" else {}, "stats": {"totalBytes": total_bytes, "ruleCount": len(rules), "targetCount": len(targets), "activeCount": active, "localIp": local_ip(), "port": PORT, "ruleLimit": int(user.get("ruleLimit", 0) or 0), "trafficLimit": limit, "trafficRemaining": max(0, limit - total_bytes) if limit else 0}}
 
 
 HTML = r"""<!doctype html>
@@ -2566,10 +2566,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/update/status":
             if not self.require():
                 return
+            if not user_is_admin(self.authenticated_user()):
+                self.send_json({"error": "无权访问系统更新"}, 403)
+                return
             self.send_json(read_online_update_status())
             return
         if path == "/api/config/export":
             if not self.require():
+                return
+            if not user_is_admin(self.authenticated_user()):
+                self.send_json({"error": "无权导出系统配置"}, 403)
                 return
             filename = time.strftime("nft-manager-%Y%m%d-%H%M%S.nftm", time.localtime())
             self.send_download(exported_config(), filename)
@@ -2610,6 +2616,9 @@ class Handler(BaseHTTPRequestHandler):
             username = self.authenticated_user()
             if path.startswith("/api/users") and not user_is_admin(username):
                 self.send_json({"error": "无权访问用户管理"}, 403)
+                return
+            if path in ("/api/settings", "/api/update/check", "/api/update/start", "/api/config/import/preview", "/api/config/import", "/api/firewall/add", "/api/firewall/delete", "/api/firewall/sync") and not user_is_admin(username):
+                self.send_json({"error": "仅管理员可以执行此操作"}, 403)
                 return
             if path == "/api/account":
                 set_account(
