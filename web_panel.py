@@ -59,7 +59,7 @@ MAX_BATCH_RULES = int(os.environ.get("NFT_MANAGER_MAX_BATCH", "1000"))
 MAX_CONFIG_BYTES = 5 * 1024 * 1024
 MAX_CONFIG_RULES = 10000
 SESSION_MAX_AGE = 86400
-WEB_PANEL_VERSION = "3.57"
+WEB_PANEL_VERSION = "3.58"
 MANAGER_SCRIPT = os.environ.get("NFT_MANAGER_SCRIPT", "/opt/nft-manager/nft.sh")
 FIREWALL_LOCK = threading.Lock()
 STATS_LOCK = threading.Lock()
@@ -2012,7 +2012,7 @@ def enforce_rule_policies(counters=None, now=None):
             status, _ = rule_policy_status(policy, counter, now=now)
             effective = status == "running"
             owner_name = resource_owner("rules", rule["lport"])
-            owner_user = current_user(owner_name)
+            owner_user = None if owner_name == "admin" else current_user(owner_name)
             if owner_user and owner_user.get("role") != "admin":
                 owner_rules = [item for item in rules if resource_owner("rules", item["lport"]) == owner_name]
                 owner_total = sum(sum(counter_bytes(counters.get(rule_counter_key(item), {})).values()) for item in owner_rules)

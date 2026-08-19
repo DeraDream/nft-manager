@@ -5,8 +5,8 @@
 #
 
 # ============== 常量定义 ==============
-SCRIPT_VERSION="3.57"
-WEB_PANEL_VERSION="3.57"
+SCRIPT_VERSION="3.58"
+WEB_PANEL_VERSION="3.58"
 CONF_DIR="/etc/nftables.d"
 CONF_FILE="${CONF_DIR}/port-forward.conf"
 TARGETS_FILE="${CONF_DIR}/targets.conf"
