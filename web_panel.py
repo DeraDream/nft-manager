@@ -59,7 +59,7 @@ MAX_BATCH_RULES = int(os.environ.get("NFT_MANAGER_MAX_BATCH", "1000"))
 MAX_CONFIG_BYTES = 5 * 1024 * 1024
 MAX_CONFIG_RULES = 10000
 SESSION_MAX_AGE = 86400
-WEB_PANEL_VERSION = "3.50"
+WEB_PANEL_VERSION = "3.51"
 MANAGER_SCRIPT = os.environ.get("NFT_MANAGER_SCRIPT", "/opt/nft-manager/nft.sh")
 FIREWALL_LOCK = threading.Lock()
 STATS_LOCK = threading.Lock()
@@ -2491,7 +2491,7 @@ function openUser(user={}){let layer=modal(`<h2>${user.id?'编辑子用户':'创
 async function saveUser(btn,id){let l=btn.closest('.modal'),d=l.querySelector('#userExpires').value;await runAction(btn,async()=>{await api('/api/users/save',{method:'POST',body:JSON.stringify({id,username:l.querySelector('#userName').value,password:l.querySelector('#userPassword').value,ruleLimit:l.querySelector('#userRuleLimit').value,trafficLimit:l.querySelector('#userTrafficLimit').value,resetDay:l.querySelector('#userResetDay').value,expiresAt:d?Math.floor(new Date(d+'T23:59:59+08:00').getTime()/1000):0})});l.remove();state.users=null;await load();toast('用户已保存','success')})}
 async function viewUser(id){let d=await api('/api/users/detail',{method:'POST',body:JSON.stringify({id})}),s=d.summary;modal(`<h2>用户详情：${esc(d.user.username)}</h2><p>规则：${s.ruleCount} / ${s.ruleLimit||'不限'}</p><p>流量：${fmt(s.trafficUsed)} / ${s.trafficLimit?fmt(s.trafficLimit):'不限'}</p><p>到期日：${s.expiresAt?policyDate(s.expiresAt):'长期'}</p><h3>转发规则</h3>${s.rules.map(r=>`<p>${esc(r.alias||'')}：${r.lport} → ${r.ip}:${r.dport}</p>`).join('')||'<p class=muted>暂无规则</p>'}<div class=dialog-actions><button class=primary onclick="this.closest('.modal').remove()">关闭</button></div>`)}
 const baseRender=render;render=function(){syncUserNav();if(state.view==='users'&&state.data?.role==='admin'){if(!state.users){api('/api/users').then(x=>{state.users=x.users||[];render()});return}let rows=state.users.filter(u=>u.role==='user').map(u=>`<tr><td>${esc(u.username)}</td><td>${u.enabled?'正常':'已停用'}</td><td>${u.ruleLimit||'不限'}</td><td>${u.trafficLimit?fmt(u.trafficLimit):'不限'}</td><td>${u.expiresAt?policyDate(u.expiresAt):'长期'}</td><td><button onclick='openUser(${JSON.stringify(u)})'>编辑</button><button onclick="viewUser('${u.id}')">详情</button></td></tr>`).join('');return shell(`<div class=panel><h2>管理用户</h2><button class=primary onclick="openUser()">创建子用户</button><div class=table-wrap><table class=table><thead><tr><th>用户名</th><th>状态</th><th>规则上限</th><th>流量额度</th><th>到期日</th><th>操作</th></tr></thead><tbody>${rows||'<tr><td colspan=6 class=muted>暂无子用户</td></tr>'}</tbody></table></div></div>`)}return baseRender()};
-const renderWithNav=render;render=function(){renderWithNav();setTimeout(syncUserNav,0)};function navTo(v){nav(v)}
+const originalMenuSync=syncUserNav;syncUserNav=function(){originalMenuSync();if(state.data?.role!=='admin'){document.querySelectorAll('.nav button').forEach(b=>{let label=(b.textContent||'').trim();if(label==='防火墙'||label==='设置'||label==='管理用户')b.remove()});if(['firewall','settings','users'].includes(state.view)){state.view='dash';localStorage.setItem('nft_manager_view','dash')}}};const renderWithNav=render;render=function(){renderWithNav();setTimeout(syncUserNav,0)};function navTo(v){nav(v)}
 boot();
 document.addEventListener('click',event=>{let menu=document.querySelector('.user-menu[open]');if(menu&&!menu.contains(event.target))menu.removeAttribute('open')});
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)pollDashboard()});
