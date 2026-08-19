@@ -59,7 +59,7 @@ MAX_BATCH_RULES = int(os.environ.get("NFT_MANAGER_MAX_BATCH", "1000"))
 MAX_CONFIG_BYTES = 5 * 1024 * 1024
 MAX_CONFIG_RULES = 10000
 SESSION_MAX_AGE = 86400
-WEB_PANEL_VERSION = "3.53"
+WEB_PANEL_VERSION = "3.54"
 MANAGER_SCRIPT = os.environ.get("NFT_MANAGER_SCRIPT", "/opt/nft-manager/nft.sh")
 FIREWALL_LOCK = threading.Lock()
 STATS_LOCK = threading.Lock()
@@ -2121,7 +2121,7 @@ def add_rules(payload, owner="admin"):
         traffic_limit = int(user.get("trafficLimit", 0) or 0)
         if traffic_limit:
             counters, _ = nft_counters()
-            used = sum(sum(counter_bytes(counters.get(rule_counter_key(r), {})).values()) for rule in existing if resource_owner("rules", rule["lport"]) == owner)
+            used = sum(sum(counter_bytes(counters.get(rule_counter_key(rule), {})).values()) for rule in existing if resource_owner("rules", rule["lport"]) == owner)
             if used >= traffic_limit:
                 raise ValueError("该用户流量已用尽，重置前不能创建新规则")
     used = {r["lport"] for r in existing}
