@@ -59,7 +59,7 @@ MAX_BATCH_RULES = int(os.environ.get("NFT_MANAGER_MAX_BATCH", "1000"))
 MAX_CONFIG_BYTES = 5 * 1024 * 1024
 MAX_CONFIG_RULES = 10000
 SESSION_MAX_AGE = 86400
-WEB_PANEL_VERSION = "3.56"
+WEB_PANEL_VERSION = "3.57"
 MANAGER_SCRIPT = os.environ.get("NFT_MANAGER_SCRIPT", "/opt/nft-manager/nft.sh")
 FIREWALL_LOCK = threading.Lock()
 STATS_LOCK = threading.Lock()
@@ -2011,6 +2011,16 @@ def enforce_rule_policies(counters=None, now=None):
                 policies_changed = True
             status, _ = rule_policy_status(policy, counter, now=now)
             effective = status == "running"
+            owner_name = resource_owner("rules", rule["lport"])
+            owner_user = current_user(owner_name)
+            if owner_user and owner_user.get("role") != "admin":
+                owner_rules = [item for item in rules if resource_owner("rules", item["lport"]) == owner_name]
+                owner_total = sum(sum(counter_bytes(counters.get(rule_counter_key(item), {})).values()) for item in owner_rules)
+                owner_used = max(0, owner_total - int(owner_user.get("trafficBaseline", 0) or 0))
+                user_limited = int(owner_user.get("trafficLimit", 0) or 0) > 0 and owner_used >= int(owner_user.get("trafficLimit", 0) or 0)
+                user_expired = int(owner_user.get("expiresAt", 0) or 0) > 0 and int(owner_user.get("expiresAt", 0)) <= now
+                if user_limited or user_expired or not owner_user.get("enabled", True):
+                    effective = False
             if bool(rule.get("enabled", True)) != effective:
                 rule["enabled"] = effective
                 rules_changed = True
