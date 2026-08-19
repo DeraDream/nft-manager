@@ -59,7 +59,7 @@ MAX_BATCH_RULES = int(os.environ.get("NFT_MANAGER_MAX_BATCH", "1000"))
 MAX_CONFIG_BYTES = 5 * 1024 * 1024
 MAX_CONFIG_RULES = 10000
 SESSION_MAX_AGE = 86400
-WEB_PANEL_VERSION = "3.55"
+WEB_PANEL_VERSION = "3.56"
 MANAGER_SCRIPT = os.environ.get("NFT_MANAGER_SCRIPT", "/opt/nft-manager/nft.sh")
 FIREWALL_LOCK = threading.Lock()
 STATS_LOCK = threading.Lock()
@@ -1235,7 +1235,7 @@ def save_subuser(payload, existing_id=None):
     user = next((u for u in users if u.get("id") == existing_id), None) if existing_id else None
     if user is None:
         salt, digest = password_hash(password)
-        user = {"id": secrets.token_hex(8), "username": username, "salt": salt, "digest": digest, "role": "user", "enabled": True, "ruleLimit": rule_limit, "trafficLimit": int(traffic_limit * 1024 ** 3), "trafficUsed": 0, "resetDay": reset_day, "expiresAt": int(payload.get("expiresAt", 0) or 0)}
+        user = {"id": secrets.token_hex(8), "username": username, "salt": salt, "digest": digest, "role": "user", "enabled": True, "ruleLimit": rule_limit, "trafficLimit": int(traffic_limit * 1024 ** 3), "trafficUsed": 0, "trafficBaseline": 0, "resetDay": reset_day, "expiresAt": int(payload.get("expiresAt", 0) or 0)}
         users.append(user)
     else:
         previous_reset_day = int(user.get("resetDay", 1) or 1)
@@ -2041,13 +2041,14 @@ def enforce_user_limits(counters=None, now=None):
         current_day = datetime.fromtimestamp(now, POLICY_TIMEZONE).day
         reset_day = max(1, min(31, int(user.get("resetDay", 1) or 1)))
         cycle = datetime.fromtimestamp(now, POLICY_TIMEZONE).strftime("%Y-%m")
+        own = [r for r in rules if resource_owner("rules", r["lport"]) == user.get("username")]
+        total_used = sum(sum(counter_bytes(counters.get(rule_counter_key(r), {})).values()) for r in own)
         if current_day >= reset_day and user.get("lastResetCycle") != cycle:
-            user["trafficUsed"] = 0; user["lastResetCycle"] = cycle
+            user["trafficBaseline"] = total_used; user["trafficUsed"] = 0; user["lastResetCycle"] = cycle
             for rule in rules:
                 if resource_owner("rules", rule["lport"]) == user.get("username") and not rule.get("enabled", True):
                     rule["enabled"] = True; changed = True
-        own = [r for r in rules if resource_owner("rules", r["lport"]) == user.get("username")]
-        used = sum(sum(counter_bytes(counters.get(rule_counter_key(r), {})).values()) for r in own)
+        used = max(0, total_used - int(user.get("trafficBaseline", 0) or 0))
         user["trafficUsed"] = used
         limited = int(user.get("trafficLimit", 0) or 0) > 0 and used >= int(user.get("trafficLimit", 0) or 0)
         expired = int(user.get("expiresAt", 0) or 0) > 0 and int(user.get("expiresAt", 0)) <= now
@@ -2124,7 +2125,9 @@ def add_rules(payload, owner="admin"):
         traffic_limit = int(user.get("trafficLimit", 0) or 0)
         if traffic_limit:
             counters, _ = nft_counters()
-            used = sum(sum(counter_bytes(counters.get(rule_counter_key(rule), {})).values()) for rule in existing if resource_owner("rules", rule["lport"]) == owner)
+            total_used = sum(sum(counter_bytes(counters.get(rule_counter_key(rule), {})).values()) for rule in existing if resource_owner("rules", rule["lport"]) == owner)
+            account = current_user(owner) or {}
+            used = max(0, total_used - int(account.get("trafficBaseline", 0) or 0))
             if used >= traffic_limit:
                 raise ValueError("该用户流量已用尽，重置前不能创建新规则")
     used = {r["lport"] for r in existing}
