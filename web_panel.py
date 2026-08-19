@@ -3,7 +3,15 @@
 import base64
 import calendar
 import concurrent.futures
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    class _PortableFcntl:
+        LOCK_EX = 1
+        LOCK_UN = 2
+        def flock(self, _file, _mode):
+            return None
+    fcntl = _PortableFcntl()
 import hashlib
 import hmac
 import http.cookies
@@ -36,6 +44,8 @@ STATS_FILE = os.path.join(CONF_DIR, "web-stats.json")
 STATS_LOCK_FILE = os.path.join(CONF_DIR, ".web-stats.lock")
 HISTORY_FILE = os.path.join(CONF_DIR, "web-history.json")
 SETTINGS_FILE = os.path.join(CONF_DIR, "web-settings.json")
+USERS_FILE = os.path.join(CONF_DIR, "web-users.json")
+OWNERS_FILE = os.path.join(CONF_DIR, "web-resource-owners.json")
 POLICIES_FILE = os.path.join(CONF_DIR, "rule-policies.json")
 UPDATE_STATUS_FILE = os.path.join(CONF_DIR, "web-update-status.json")
 FIREWALL_CONF = os.path.join(CONF_DIR, "firewall.conf")
@@ -49,7 +59,7 @@ MAX_BATCH_RULES = int(os.environ.get("NFT_MANAGER_MAX_BATCH", "1000"))
 MAX_CONFIG_BYTES = 5 * 1024 * 1024
 MAX_CONFIG_RULES = 10000
 SESSION_MAX_AGE = 86400
-WEB_PANEL_VERSION = "3.48"
+WEB_PANEL_VERSION = "3.49"
 MANAGER_SCRIPT = os.environ.get("NFT_MANAGER_SCRIPT", "/opt/nft-manager/nft.sh")
 FIREWALL_LOCK = threading.Lock()
 STATS_LOCK = threading.Lock()
@@ -59,7 +69,10 @@ RULE_COUNTER_SAMPLE_INTERVAL = 10
 RULE_ACTIVITY_WINDOW_SECONDS = 20
 DEFAULT_PANEL_TITLE = "nft-manager"
 DEFAULT_DASHBOARD_POLL_SECONDS = 10
-POLICY_TIMEZONE = ZoneInfo("Asia/Shanghai") if ZoneInfo else timezone(timedelta(hours=8))
+try:
+    POLICY_TIMEZONE = ZoneInfo("Asia/Shanghai") if ZoneInfo else timezone(timedelta(hours=8))
+except Exception:
+    POLICY_TIMEZONE = timezone(timedelta(hours=8))
 POLICY_SCHEMA_VERSION = 1
 
 
@@ -1097,6 +1110,171 @@ def ensure_auth():
     os.chmod(AUTH_FILE, 0o600)
 
 
+def _valid_username(value):
+    value = str(value or "").strip()
+    if not value or len(value) > 32 or "|" in value or any(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in value):
+        raise ValueError("用户名长度应为 1-32 个字符，且不能包含空格或特殊字符")
+    return value
+
+
+def _default_users():
+    username, salt, digest = read_auth()
+    return {"version": 1, "users": [{"id": "admin", "username": username, "salt": salt, "digest": digest, "role": "admin", "enabled": True, "ruleLimit": 0, "trafficLimit": 0, "trafficUsed": 0, "resetDay": 1, "expiresAt": 0}]}
+
+
+def read_users():
+    ensure_auth()
+    if not os.path.exists(USERS_FILE):
+        data = _default_users()
+        try:
+            atomic_write(USERS_FILE, json.dumps(data, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+        return data["users"]
+    try:
+        data = json.load(open(USERS_FILE, encoding="utf-8"))
+        users = data.get("users", []) if isinstance(data, dict) else []
+    except Exception:
+        users = []
+    if not users:
+        users = _default_users()["users"]
+    return users
+
+
+def save_users(users):
+    atomic_write(USERS_FILE, json.dumps({"version": 1, "users": users}, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def read_owners():
+    try:
+        data = json.load(open(OWNERS_FILE, encoding="utf-8"))
+        return data if isinstance(data, dict) else {"rules": {}, "targets": {}}
+    except Exception:
+        return {"rules": {}, "targets": {}}
+
+
+def save_owners(data):
+    atomic_write(OWNERS_FILE, json.dumps(data, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def resource_owner(kind, key):
+    owners = read_owners().get(kind, {})
+    return owners.get(str(key), "admin")
+
+
+def set_resource_owner(kind, key, owner):
+    data = read_owners()
+    data.setdefault(kind, {})[str(key)] = owner
+    save_owners(data)
+
+
+def filter_resources(username, rules=None, targets=None):
+    user = current_user(username)
+    is_admin = user and user.get("role") == "admin"
+    rules = parse_rules() if rules is None else rules
+    targets = read_targets() if targets is None else targets
+    if is_admin:
+        return rules, targets
+    own_rules = [r for r in rules if resource_owner("rules", r["lport"]) == username]
+    ips = {r["ip"] for r in own_rules}
+    own_targets = [t for t in targets if resource_owner("targets", t["ip"]) == username or t["ip"] in ips]
+    return own_rules, own_targets
+
+
+def ensure_resource_owners():
+    data = read_owners()
+    changed = False
+    for rule in parse_rules():
+        key = str(rule["lport"])
+        if key not in data.setdefault("rules", {}):
+            data["rules"][key] = "admin"
+            changed = True
+    for target in read_targets():
+        key = target["ip"]
+        if key not in data.setdefault("targets", {}):
+            data["targets"][key] = "admin"
+            changed = True
+    if changed:
+        save_owners(data)
+
+
+def user_is_admin(username):
+    user = current_user(username)
+    return bool(user and user.get("role") == "admin")
+
+
+def user_resource_summary(username, counters=None):
+    rules, targets = filter_resources(username)
+    counters = counters or nft_counters()[0]
+    total = sum(sum(counter_bytes(counters.get(rule_counter_key(r), {})).values()) for r in rules)
+    user = current_user(username) or {}
+    return {"rules": rules, "targets": targets, "ruleCount": len(rules), "targetCount": len(targets), "trafficUsed": total, "trafficLimit": int(user.get("trafficLimit", 0) or 0), "ruleLimit": int(user.get("ruleLimit", 0) or 0), "resetDay": int(user.get("resetDay", 1) or 1), "expiresAt": int(user.get("expiresAt", 0) or 0), "enabled": bool(user.get("enabled", True))}
+
+
+def require_rule_owner(username, ports):
+    if user_is_admin(username): return
+    for port in ports:
+        if resource_owner("rules", port) != username:
+            raise ValueError("无权操作其他用户的转发规则")
+
+
+def save_subuser(payload, existing_id=None):
+    users = read_users()
+    username = _valid_username(payload.get("username"))
+    password = str(payload.get("password") or "")
+    if not existing_id and len(password) < 4:
+        raise ValueError("密码至少 4 位")
+    if any(u.get("username") == username and u.get("id") != existing_id for u in users):
+        raise ValueError("用户名已存在")
+    try:
+        rule_limit = int(payload.get("ruleLimit", 0) or 0); traffic_limit = float(payload.get("trafficLimit", 0) or 0); reset_day = int(payload.get("resetDay", 1) or 1)
+    except (TypeError, ValueError):
+        raise ValueError("规则数、流量和重置日格式无效")
+    if rule_limit < 0 or traffic_limit < 0 or not 1 <= reset_day <= 31:
+        raise ValueError("规则数、流量和重置日必须是有效的非负值，重置日为 1-31")
+    user = next((u for u in users if u.get("id") == existing_id), None) if existing_id else None
+    if user is None:
+        salt, digest = password_hash(password)
+        user = {"id": secrets.token_hex(8), "username": username, "salt": salt, "digest": digest, "role": "user", "enabled": True, "ruleLimit": rule_limit, "trafficLimit": int(traffic_limit * 1024 ** 3), "trafficUsed": 0, "resetDay": reset_day, "expiresAt": int(payload.get("expiresAt", 0) or 0)}
+        users.append(user)
+    else:
+        user["username"] = username; user["ruleLimit"] = rule_limit; user["trafficLimit"] = int(traffic_limit * 1024 ** 3); user["resetDay"] = reset_day; user["expiresAt"] = int(payload.get("expiresAt", 0) or 0); user["enabled"] = bool(payload.get("enabled", user.get("enabled", True)))
+        if password:
+            if len(password) < 4: raise ValueError("密码至少 4 位")
+            user["salt"], user["digest"] = password_hash(password)
+    save_users(users)
+    return user
+
+
+def delete_subuser(user_id):
+    users = read_users(); user = next((u for u in users if u.get("id") == user_id and u.get("role") == "user"), None)
+    if not user: raise ValueError("子用户不存在")
+    username = user["username"]
+    save_users([u for u in users if u.get("id") != user_id])
+    owners = read_owners()
+    owners["rules"] = {k: v for k, v in owners.get("rules", {}).items() if v != username}
+    owners["targets"] = {k: v for k, v in owners.get("targets", {}).items() if v != username}
+    save_owners(owners)
+
+
+def current_user(username):
+    for user in read_users():
+        if user.get("username") == username:
+            return user
+    return None
+
+
+def verify_user_password(username, password):
+    for user in read_users():
+        if user.get("username") != username or not user.get("enabled", True):
+            continue
+        if user.get("expiresAt") and int(user["expiresAt"]) <= int(time.time()):
+            return False
+        _, digest = password_hash(password, base64.b64decode(user["salt"]))
+        return hmac.compare_digest(digest, user.get("digest", ""))
+    return False
+
+
 def read_auth():
     ensure_auth()
     with open(AUTH_FILE, encoding="utf-8") as source:
@@ -1131,6 +1309,16 @@ def set_account(old_password, new_username, new_password=""):
         raise ValueError("用户名和密码均未修改")
     atomic_write(AUTH_FILE, f"{new_username}|{salt_b64}|{digest_b64}\n")
     os.chmod(AUTH_FILE, 0o600)
+    if os.path.exists(USERS_FILE):
+        users = read_users()
+        for item in users:
+            if item.get("role") == "admin":
+                item["username"], item["salt"], item["digest"] = new_username, salt_b64, digest_b64
+        save_users(users)
+        owners = read_owners()
+        owners["rules"] = {k: (new_username if v == user else v) for k, v in owners.get("rules", {}).items()}
+        owners["targets"] = {k: (new_username if v == user else v) for k, v in owners.get("targets", {}).items()}
+        save_owners(owners)
 
 
 def set_password(old_password, new_password):
@@ -1139,7 +1327,8 @@ def set_password(old_password, new_password):
 
 
 def sign_session(username, ts):
-    _, _, digest_b64 = read_auth()
+    matched = current_user(username)
+    digest_b64 = matched.get("digest") if matched else read_auth()[2]
     msg = f"{username}|{ts}"
     sig = hmac.new(digest_b64.encode(), msg.encode(), hashlib.sha256).hexdigest()
     return base64.urlsafe_b64encode(f"{msg}|{sig}".encode()).decode()
@@ -1154,9 +1343,12 @@ def verify_session(token):
         return False
     if time.time() - ts > SESSION_MAX_AGE:
         return False
-    user, _, digest_b64 = read_auth()
-    if username != user:
+    matched = current_user(username)
+    if not matched or not matched.get("enabled", True):
         return False
+    if matched.get("expiresAt") and int(matched["expiresAt"]) <= int(time.time()):
+        return False
+    digest_b64 = matched.get("digest", "")
     expected = hmac.new(digest_b64.encode(), f"{username}|{ts}".encode(), hashlib.sha256).hexdigest()
     return hmac.compare_digest(sig, expected)
 
@@ -1838,6 +2030,33 @@ def enforce_rule_policies(counters=None, now=None):
     return rules, policies
 
 
+def enforce_user_limits(counters=None, now=None):
+    now = int(now or time.time()); counters = counters or nft_counters()[0]; rules = parse_rules(); changed = False
+    users = read_users()
+    for user in users:
+        if user.get("role") == "admin": continue
+        current_day = datetime.fromtimestamp(now, POLICY_TIMEZONE).day
+        reset_day = max(1, min(31, int(user.get("resetDay", 1) or 1)))
+        cycle = datetime.fromtimestamp(now, POLICY_TIMEZONE).strftime("%Y-%m")
+        if current_day >= reset_day and user.get("lastResetCycle") != cycle:
+            user["trafficUsed"] = 0; user["lastResetCycle"] = cycle
+            for rule in rules:
+                if resource_owner("rules", rule["lport"]) == user.get("username") and not rule.get("enabled", True):
+                    rule["enabled"] = True; changed = True
+        own = [r for r in rules if resource_owner("rules", r["lport"]) == user.get("username")]
+        used = sum(sum(counter_bytes(counters.get(rule_counter_key(r), {})).values()) for r in own)
+        user["trafficUsed"] = used
+        limited = int(user.get("trafficLimit", 0) or 0) > 0 and used >= int(user.get("trafficLimit", 0) or 0)
+        expired = int(user.get("expiresAt", 0) or 0) > 0 and int(user.get("expiresAt", 0)) <= now
+        if limited or expired or not user.get("enabled", True):
+            for rule in own:
+                if rule.get("enabled", True): rule["enabled"] = False; changed = True
+    save_users(users)
+    if changed:
+        write_rules(rules); reload_rules()
+    return rules
+
+
 def parse_port_tokens(tokens):
     ports = []
     seen = set()
@@ -1890,9 +2109,21 @@ def expand_forward(payload):
     return rules
 
 
-def add_rules(payload):
+def add_rules(payload, owner="admin"):
     existing = parse_rules()
     new_rules = expand_forward(payload)
+    user = current_user(owner) or {}
+    if user.get("role") != "admin":
+        own_count = len([r for r in existing if resource_owner("rules", r["lport"]) == owner])
+        limit = int(user.get("ruleLimit", 0) or 0)
+        if limit and own_count + len(new_rules) > limit:
+            raise ValueError("已达到规则数量上限")
+        traffic_limit = int(user.get("trafficLimit", 0) or 0)
+        if traffic_limit:
+            counters, _ = nft_counters()
+            used = sum(sum(counter_bytes(counters.get(rule_counter_key(r), {})).values()) for rule in existing if resource_owner("rules", rule["lport"]) == owner)
+            if used >= traffic_limit:
+                raise ValueError("该用户流量已用尽，重置前不能创建新规则")
     used = {r["lport"] for r in existing}
     conflict = [r["lport"] for r in new_rules if r["lport"] in used]
     if conflict:
@@ -1912,6 +2143,8 @@ def add_rules(payload):
             new_policies[str(rule["lport"])] = policy
     try:
         write_rules(existing + new_rules)
+        for rule in new_rules:
+            set_resource_owner("rules", rule["lport"], owner)
         save_rule_policies(new_policies)
         reload_rules()
         if open_firewall:
@@ -2050,10 +2283,14 @@ def reset_rule_period(payload):
     enforce_rule_policies(counters=counters)
 
 
-def dashboard():
+def dashboard(username=None):
+    username = username or read_auth()[0]
     targets = read_targets()
     counters, history = nft_counters()
     rules, policies = enforce_rule_policies(counters=counters)
+    enforce_user_limits(counters=counters)
+    rules, policies = enforce_rule_policies(counters=counters)
+    rules, targets = filter_resources(username, rules, targets)
     enriched = []
     total_bytes = 0
     active = 0
@@ -2084,7 +2321,9 @@ def dashboard():
             "periodTotalBytes": period_usage["total"],
             "periodUsageBytes": period_usage["selected"],
         })
-    return {"username": read_auth()[0], "targets": targets, "rules": enriched, "history": history, "settings": read_settings(), "firewall": {"ports": read_firewall_ports(), "baselinePorts": [item["port"] for item in firewall_baseline_ports()], "enabled": os.path.exists(FIREWALL_CONF)}, "stats": {"totalBytes": total_bytes, "ruleCount": len(rules), "targetCount": len(targets), "activeCount": active, "localIp": local_ip(), "port": PORT}}
+    user = current_user(username) or {}
+    limit = int(user.get("trafficLimit", 0) or 0)
+    return {"username": username, "role": user.get("role", "admin"), "user": user, "targets": targets, "rules": enriched, "history": history, "settings": read_settings(), "firewall": {"ports": read_firewall_ports(), "baselinePorts": [item["port"] for item in firewall_baseline_ports()], "enabled": os.path.exists(FIREWALL_CONF)}, "stats": {"totalBytes": total_bytes, "ruleCount": len(rules), "targetCount": len(targets), "activeCount": active, "localIp": local_ip(), "port": PORT, "ruleLimit": int(user.get("ruleLimit", 0) or 0), "trafficLimit": limit, "trafficRemaining": max(0, limit - total_bytes) if limit else 0}}
 
 
 HTML = r"""<!doctype html>
@@ -2247,6 +2486,12 @@ async function logout(){document.querySelector('.user-menu')?.removeAttribute('o
 async function boot(){try{let publicSettings=await api('/api/public-settings');state.publicTitle=publicSettings.panelTitle||'nft-manager';document.title=state.publicTitle}catch(e){}if(authToken()){loading();load()}else login()}
 async function pollDashboard(){if(!state.data||!authToken()||state.view!=='dash'||document.hidden||state.dashboardPollBusy)return;state.dashboardPollBusy=true;try{await load()}finally{state.dashboardPollBusy=false}}
 function syncDashboardPoll(){let seconds=Math.min(300,Math.max(2,Number(state.data?.settings?.dashboardPollSeconds||10)));if(state.dashboardPollTimer&&state.dashboardPollSeconds===seconds)return;if(state.dashboardPollTimer)clearInterval(state.dashboardPollTimer);state.dashboardPollSeconds=seconds;state.dashboardPollTimer=setInterval(pollDashboard,seconds*1000)}
+const originalRender=render;function syncUserNav(){let nav=document.querySelector('.nav');if(!nav)return;let old=nav.querySelector('[data-users-nav]');if(state.data?.role==='admin'){if(!old){let b=document.createElement('button');b.dataset.usersNav='1';b.className=state.view==='users'?'active':'';b.onclick=()=>navTo('users');b.innerHTML='<span class=nav-icon aria-hidden=true>♙</span><span>管理用户</span>';nav.appendChild(b)}}else if(old)old.remove()}
+function openUser(user={}){let layer=modal(`<h2>${user.id?'编辑子用户':'创建子用户'}</h2><div class=field><label>用户名</label><input id=userName maxlength=32 value="${esc(user.username||'')}"></div><div class=field><label>密码${user.id?'（留空不修改）':''}</label><input id=userPassword type=password minlength=4></div><div class=field><label>规则条数上限（0为不限）</label><input id=userRuleLimit type=number min=0 value="${Number(user.ruleLimit||0)}"></div><div class=field><label>流量额度（GB，0为不限）</label><input id=userTrafficLimit type=number min=0 step=.01 value="${user.trafficLimit?Number(user.trafficLimit)/1073741824:0}"></div><div class=field><label>重置日（每月1-31日）</label><input id=userResetDay type=number min=1 max=31 value="${Number(user.resetDay||1)}"></div><div class=field><label>到期日（留空为长期）</label><input id=userExpires type=date value="${user.expiresAt?dateInputValue(user.expiresAt).slice(0,10):''}"></div><div class=dialog-actions><button class=ghost onclick="this.closest('.modal').remove()">取消</button><button class=primary onclick="saveUser(this,'${user.id||''}')">保存</button></div>`);return layer}
+async function saveUser(btn,id){let l=btn.closest('.modal'),d=l.querySelector('#userExpires').value;await runAction(btn,async()=>{await api('/api/users/save',{method:'POST',body:JSON.stringify({id,username:l.querySelector('#userName').value,password:l.querySelector('#userPassword').value,ruleLimit:l.querySelector('#userRuleLimit').value,trafficLimit:l.querySelector('#userTrafficLimit').value,resetDay:l.querySelector('#userResetDay').value,expiresAt:d?Math.floor(new Date(d+'T23:59:59+08:00').getTime()/1000):0})});l.remove();state.users=null;await load();toast('用户已保存','success')})}
+async function viewUser(id){let d=await api('/api/users/detail',{method:'POST',body:JSON.stringify({id})}),s=d.summary;modal(`<h2>用户详情：${esc(d.user.username)}</h2><p>规则：${s.ruleCount} / ${s.ruleLimit||'不限'}</p><p>流量：${fmt(s.trafficUsed)} / ${s.trafficLimit?fmt(s.trafficLimit):'不限'}</p><p>到期日：${s.expiresAt?policyDate(s.expiresAt):'长期'}</p><h3>转发规则</h3>${s.rules.map(r=>`<p>${esc(r.alias||'')}：${r.lport} → ${r.ip}:${r.dport}</p>`).join('')||'<p class=muted>暂无规则</p>'}<div class=dialog-actions><button class=primary onclick="this.closest('.modal').remove()">关闭</button></div>`)}
+const baseRender=render;render=function(){syncUserNav();if(state.view==='users'&&state.data?.role==='admin'){if(!state.users){api('/api/users').then(x=>{state.users=x.users||[];render()});return}let rows=state.users.filter(u=>u.role==='user').map(u=>`<tr><td>${esc(u.username)}</td><td>${u.enabled?'正常':'已停用'}</td><td>${u.ruleLimit||'不限'}</td><td>${u.trafficLimit?fmt(u.trafficLimit):'不限'}</td><td>${u.expiresAt?policyDate(u.expiresAt):'长期'}</td><td><button onclick='openUser(${JSON.stringify(u)})'>编辑</button><button onclick="viewUser('${u.id}')">详情</button></td></tr>`).join('');return shell(`<div class=panel><h2>管理用户</h2><button class=primary onclick="openUser()">创建子用户</button><div class=table-wrap><table class=table><thead><tr><th>用户名</th><th>状态</th><th>规则上限</th><th>流量额度</th><th>到期日</th><th>操作</th></tr></thead><tbody>${rows||'<tr><td colspan=6 class=muted>暂无子用户</td></tr>'}</tbody></table></div></div>`)}return baseRender()};
+const renderWithNav=render;render=function(){renderWithNav();setTimeout(syncUserNav,0)};function navTo(v){nav(v)}
 boot();
 document.addEventListener('click',event=>{let menu=document.querySelector('.user-menu[open]');if(menu&&!menu.contains(event.target))menu.removeAttribute('open')});
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)pollDashboard()});
@@ -2281,12 +2526,21 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def authed(self):
+        return bool(self.authenticated_user())
+
+    def authenticated_user(self):
         auth = self.headers.get("Authorization", "")
-        if auth.startswith("Bearer ") and verify_session(auth.split(" ", 1)[1].strip()):
-            return True
-        cookie = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
-        sid = cookie.get("sid")
-        return bool(sid and verify_session(sid.value))
+        token = auth.split(" ", 1)[1].strip() if auth.startswith("Bearer ") else ""
+        if not token:
+            cookie = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
+            sid = cookie.get("sid")
+            token = sid.value if sid else ""
+        if not token or not verify_session(token):
+            return None
+        try:
+            return base64.urlsafe_b64decode(token.encode()).decode().split("|", 2)[0]
+        except Exception:
+            return None
 
     def require(self):
         if not self.authed():
@@ -2302,8 +2556,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/state":
             if not self.require():
                 return
-            self.send_json(dashboard())
+            self.send_json(dashboard(self.authenticated_user()))
             return
+        if path == "/api/users":
+            if not self.require(): return
+            if not user_is_admin(self.authenticated_user()):
+                self.send_json({"error": "无权访问用户管理"}, 403); return
+            self.send_json({"users": [{k: v for k, v in u.items() if k not in ("salt", "digest")} for u in read_users()]}); return
         if path == "/api/update/status":
             if not self.require():
                 return
@@ -2328,7 +2587,7 @@ class Handler(BaseHTTPRequestHandler):
             path = urlparse(self.path).path
             data = self.body()
             if path == "/api/login":
-                if verify_password(data.get("username", ""), data.get("password", "")):
+                if verify_user_password(data.get("username", ""), data.get("password", "")):
                     sid = sign_session(data.get("username", ""), int(time.time()))
                     raw = json.dumps({"ok": True, "token": sid}).encode()
                     self.send_response(200)
@@ -2348,6 +2607,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if not self.require():
                 return
+            username = self.authenticated_user()
+            if path.startswith("/api/users") and not user_is_admin(username):
+                self.send_json({"error": "无权访问用户管理"}, 403)
+                return
             if path == "/api/account":
                 set_account(
                     data.get("oldPassword", ""),
@@ -2359,6 +2622,19 @@ class Handler(BaseHTTPRequestHandler):
                     headers={"Set-Cookie": "sid=; Max-Age=0; HttpOnly; Path=/; SameSite=Lax"},
                 )
                 return
+            if path == "/api/users":
+                self.send_json({"users": [{k: v for k, v in u.items() if k not in ("salt", "digest")} for u in read_users()]})
+                return
+            if path == "/api/users/save":
+                user = save_subuser(data, data.get("id"))
+                self.send_json({"user": {k: v for k, v in user.items() if k not in ("salt", "digest")}})
+                return
+            if path == "/api/users/delete":
+                delete_subuser(data.get("id")); self.send_json({"ok": True}); return
+            if path == "/api/users/detail":
+                target = next((u for u in read_users() if u.get("id") == data.get("id")), None)
+                if not target: raise ValueError("用户不存在")
+                self.send_json({"user": {k: v for k, v in target.items() if k not in ("salt", "digest")}, "summary": user_resource_summary(target["username"], nft_counters()[0])}); return
             if path == "/api/password":
                 set_password(data.get("oldPassword", ""), data.get("newPassword", ""))
             elif path == "/api/settings":
@@ -2388,6 +2664,7 @@ class Handler(BaseHTTPRequestHandler):
                 if any(t["alias"] == alias for t in others):
                     raise ValueError("别名已存在")
                 write_targets(others + [{"alias": alias, "ip": ip}])
+                set_resource_owner("targets", ip, username)
                 if old and old != ip:
                     rules = parse_rules()
                     changed = False
@@ -2410,14 +2687,18 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("该主机仍有转发规则，请先删除规则")
                 write_targets([t for t in read_targets() if t["ip"] != ip])
             elif path == "/api/rules/add":
-                add_rules(data)
+                add_rules(data, username)
             elif path == "/api/rules/update":
+                require_rule_owner(username, [data.get("oldLport")])
                 update_rule(data)
             elif path == "/api/rules/delete":
+                require_rule_owner(username, data.get("lports", []))
                 delete_rules(data)
             elif path == "/api/rules/toggle":
+                require_rule_owner(username, [data.get("lport")])
                 toggle_rule(data)
             elif path == "/api/rules/reset-period":
+                require_rule_owner(username, [data.get("lport")])
                 reset_rule_period(data)
             elif path == "/api/rules/connectivity":
                 self.send_json({"results": rule_connectivity_checks(data.get("lport"))})
@@ -2442,6 +2723,7 @@ def traffic_sampler_loop():
         try:
             counters, _ = nft_counters()
             enforce_rule_policies(counters=counters)
+            enforce_user_limits(counters=counters)
         except Exception:
             pass
 
@@ -2452,6 +2734,7 @@ if __name__ == "__main__":
         nft_counters()
         raise SystemExit(0)
     migration_ok = migrate_legacy_data()
+    ensure_resource_owners()
     if "--firewall-list" in sys.argv:
         print(firewall_ports_table(read_firewall_ports(), os.path.exists(FIREWALL_CONF)))
         raise SystemExit(0)
