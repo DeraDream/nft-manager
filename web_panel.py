@@ -59,7 +59,7 @@ MAX_BATCH_RULES = int(os.environ.get("NFT_MANAGER_MAX_BATCH", "1000"))
 MAX_CONFIG_BYTES = 5 * 1024 * 1024
 MAX_CONFIG_RULES = 10000
 SESSION_MAX_AGE = 86400
-WEB_PANEL_VERSION = "3.54"
+WEB_PANEL_VERSION = "3.55"
 MANAGER_SCRIPT = os.environ.get("NFT_MANAGER_SCRIPT", "/opt/nft-manager/nft.sh")
 FIREWALL_LOCK = threading.Lock()
 STATS_LOCK = threading.Lock()
@@ -1238,7 +1238,10 @@ def save_subuser(payload, existing_id=None):
         user = {"id": secrets.token_hex(8), "username": username, "salt": salt, "digest": digest, "role": "user", "enabled": True, "ruleLimit": rule_limit, "trafficLimit": int(traffic_limit * 1024 ** 3), "trafficUsed": 0, "resetDay": reset_day, "expiresAt": int(payload.get("expiresAt", 0) or 0)}
         users.append(user)
     else:
+        previous_reset_day = int(user.get("resetDay", 1) or 1)
         user["username"] = username; user["ruleLimit"] = rule_limit; user["trafficLimit"] = int(traffic_limit * 1024 ** 3); user["resetDay"] = reset_day; user["expiresAt"] = int(payload.get("expiresAt", 0) or 0); user["enabled"] = bool(payload.get("enabled", user.get("enabled", True)))
+        if previous_reset_day != reset_day:
+            user["lastResetCycle"] = ""
         if password:
             if len(password) < 4: raise ValueError("密码至少 4 位")
             user["salt"], user["digest"] = password_hash(password)
