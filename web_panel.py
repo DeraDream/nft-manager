@@ -1173,8 +1173,6 @@ def filter_resources(username, rules=None, targets=None):
     is_admin = user and user.get("role") == "admin"
     rules = parse_rules() if rules is None else rules
     targets = read_targets() if targets is None else targets
-    if is_admin:
-        return rules, targets
     own_rules = [r for r in rules if resource_owner("rules", r["lport"]) == username]
     ips = {r["ip"] for r in own_rules}
     own_targets = [t for t in targets if resource_owner("targets", t["ip"]) == username or t["ip"] in ips]
