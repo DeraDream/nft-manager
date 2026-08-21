@@ -59,7 +59,7 @@ MAX_BATCH_RULES = int(os.environ.get("NFT_MANAGER_MAX_BATCH", "1000"))
 MAX_CONFIG_BYTES = 5 * 1024 * 1024
 MAX_CONFIG_RULES = 10000
 SESSION_MAX_AGE = 86400
-WEB_PANEL_VERSION = "3.59"
+WEB_PANEL_VERSION = "3.60"
 MANAGER_SCRIPT = os.environ.get("NFT_MANAGER_SCRIPT", "/opt/nft-manager/nft.sh")
 FIREWALL_LOCK = threading.Lock()
 STATS_LOCK = threading.Lock()
@@ -1206,7 +1206,8 @@ def user_resource_summary(username, counters=None):
     counters = counters or nft_counters()[0]
     total = sum(sum(counter_bytes(counters.get(rule_counter_key(r), {})).values()) for r in rules)
     user = current_user(username) or {}
-    return {"rules": rules, "targets": targets, "ruleCount": len(rules), "targetCount": len(targets), "trafficUsed": total, "trafficLimit": int(user.get("trafficLimit", 0) or 0), "ruleLimit": int(user.get("ruleLimit", 0) or 0), "resetDay": int(user.get("resetDay", 1) or 1), "expiresAt": int(user.get("expiresAt", 0) or 0), "enabled": bool(user.get("enabled", True))}
+    used = max(0, total - int(user.get("trafficBaseline", 0) or 0))
+    return {"rules": rules, "targets": targets, "ruleCount": len(rules), "targetCount": len(targets), "trafficUsed": used, "trafficLimit": int(user.get("trafficLimit", 0) or 0), "ruleLimit": int(user.get("ruleLimit", 0) or 0), "resetDay": int(user.get("resetDay", 1) or 1), "expiresAt": int(user.get("expiresAt", 0) or 0), "enabled": bool(user.get("enabled", True))}
 
 
 def require_rule_owner(username, ports):
@@ -1214,6 +1215,16 @@ def require_rule_owner(username, ports):
     for port in ports:
         if resource_owner("rules", port) != username:
             raise ValueError("无权操作其他用户的转发规则")
+
+
+def require_target_owner(username, values):
+    if user_is_admin(username):
+        return
+    targets = {item["ip"] for item in read_targets()}
+    for value in values:
+        ip = normalize_host(value)
+        if not ip or ip not in targets or resource_owner("targets", ip) != username:
+            raise ValueError("无权操作其他用户的主机")
 
 
 def save_subuser(payload, existing_id=None):
@@ -1251,6 +1262,10 @@ def delete_subuser(user_id):
     users = read_users(); user = next((u for u in users if u.get("id") == user_id and u.get("role") == "user"), None)
     if not user: raise ValueError("子用户不存在")
     username = user["username"]
+    ports = [rule["lport"] for rule in parse_rules() if resource_owner("rules", rule["lport"]) == username]
+    if ports:
+        delete_rules({"lports": ports, "closeFirewall": True})
+    write_targets([target for target in read_targets() if resource_owner("targets", target["ip"]) != username])
     save_users([u for u in users if u.get("id") != user_id])
     owners = read_owners()
     owners["rules"] = {k: v for k, v in owners.get("rules", {}).items() if v != username}
@@ -1274,6 +1289,20 @@ def verify_user_password(username, password):
         _, digest = password_hash(password, base64.b64decode(user["salt"]))
         return hmac.compare_digest(digest, user.get("digest", ""))
     return False
+
+
+def set_user_password(username, old_password, new_password):
+    user = current_user(username)
+    if not user or user.get("role") == "admin" or not verify_user_password(username, old_password):
+        raise ValueError("旧密码错误")
+    if len(new_password) < 4:
+        raise ValueError("新密码至少 4 位")
+    users = read_users()
+    for item in users:
+        if item.get("username") == username:
+            item["salt"], item["digest"] = password_hash(new_password)
+            break
+    save_users(users)
 
 
 def read_auth():
@@ -2053,9 +2082,6 @@ def enforce_user_limits(counters=None, now=None):
         total_used = sum(sum(counter_bytes(counters.get(rule_counter_key(r), {})).values()) for r in own)
         if current_day >= reset_day and user.get("lastResetCycle") != cycle:
             user["trafficBaseline"] = total_used; user["trafficUsed"] = 0; user["lastResetCycle"] = cycle
-            for rule in rules:
-                if resource_owner("rules", rule["lport"]) == user.get("username") and not rule.get("enabled", True):
-                    rule["enabled"] = True; changed = True
         used = max(0, total_used - int(user.get("trafficBaseline", 0) or 0))
         user["trafficUsed"] = used
         limited = int(user.get("trafficLimit", 0) or 0) > 0 and used >= int(user.get("trafficLimit", 0) or 0)
@@ -2126,6 +2152,7 @@ def add_rules(payload, owner="admin"):
     new_rules = expand_forward(payload)
     user = current_user(owner) or {}
     if user.get("role") != "admin":
+        require_target_owner(owner, [rule["ip"] for rule in new_rules])
         own_count = len([r for r in existing if resource_owner("rules", r["lport"]) == owner])
         limit = int(user.get("ruleLimit", 0) or 0)
         if limit and own_count + len(new_rules) > limit:
@@ -2219,6 +2246,11 @@ def update_rule(payload):
         if policy.get("manageFirewall") and not new_rules[0].get("enabled"):
             close_ports.append(new_rules[0]["lport"])
         sync_policy_firewall(open_ports, close_ports)
+        if old_lport != new_rules[0]["lport"]:
+            owners = read_owners()
+            owner = owners.setdefault("rules", {}).pop(str(old_lport), "admin")
+            owners["rules"][str(new_rules[0]["lport"])] = owner
+            save_owners(owners)
     except Exception:
         write_rules(rules)
         save_rule_policies(old_policies)
@@ -2244,6 +2276,10 @@ def delete_rules(payload):
         reload_rules()
         if close_firewall:
             remove_forward_firewall_ports(ports)
+        owners = read_owners()
+        for port in ports:
+            owners.setdefault("rules", {}).pop(str(port), None)
+        save_owners(owners)
     except Exception:
         write_rules(existing)
         save_rule_policies(old_policies)
@@ -2337,7 +2373,9 @@ def dashboard(username=None):
         })
     user = current_user(username) or {}
     limit = int(user.get("trafficLimit", 0) or 0)
-    return {"username": username, "role": user.get("role", "admin"), "user": user, "targets": targets, "rules": enriched, "history": history, "settings": read_settings(), "firewall": {"ports": read_firewall_ports(), "baselinePorts": [item["port"] for item in firewall_baseline_ports()], "enabled": os.path.exists(FIREWALL_CONF)} if user.get("role") == "admin" else {}, "stats": {"totalBytes": total_bytes, "ruleCount": len(rules), "targetCount": len(targets), "activeCount": active, "localIp": local_ip(), "port": PORT, "ruleLimit": int(user.get("ruleLimit", 0) or 0), "trafficLimit": limit, "trafficRemaining": max(0, limit - total_bytes) if limit else 0}}
+    traffic_used = max(0, total_bytes - int(user.get("trafficBaseline", 0) or 0))
+    safe_user = {key: value for key, value in user.items() if key not in ("salt", "digest")}
+    return {"username": username, "role": user.get("role", "admin"), "user": safe_user, "targets": targets, "rules": enriched, "history": history if user.get("role") == "admin" else {}, "settings": read_settings(), "firewall": {"ports": read_firewall_ports(), "baselinePorts": [item["port"] for item in firewall_baseline_ports()], "enabled": os.path.exists(FIREWALL_CONF)} if user.get("role") == "admin" else {}, "stats": {"totalBytes": total_bytes, "ruleCount": len(rules), "targetCount": len(targets), "activeCount": active, "localIp": local_ip(), "port": PORT, "ruleLimit": int(user.get("ruleLimit", 0) or 0), "trafficLimit": limit, "trafficUsed": traffic_used, "trafficRemaining": max(0, limit - traffic_used) if limit else 0}}
 
 
 HTML = r"""<!doctype html>
@@ -2362,13 +2400,14 @@ button,button.ghost{background:var(--button-bg);color:var(--button-text)}button.
 @media(min-width:761px){.page-with-fabs{padding-bottom:0}.page-with-fabs>.fab-stack{position:static;flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:flex-end;margin-bottom:14px}.table th,.table td{text-align:center;vertical-align:middle}.table td.actions{justify-content:center}.table td[data-label="策略"] .policy-summary{width:100%;min-width:0;display:grid;justify-items:center;gap:2px;text-align:center}.table td[data-label="策略"] .policy-summary-row{display:block;width:100%;text-align:center}.table td[data-label="策略"] .policy-summary-row span:first-child{display:none}.table td[data-label="策略"] .policy-summary-row b{display:block;white-space:nowrap}.table td[data-label="策略"] .quota-progress{width:min(110px,100%);margin:5px auto}}
 @media(max-width:1100px) and (min-width:761px){.cards{grid-template-columns:repeat(2,minmax(160px,1fr))}}
 @media(max-width:760px){
-body{font-size:14px;overflow-x:hidden}.app{display:block;min-height:100dvh}.side{position:fixed;z-index:8;inset:auto 0 0 0;width:auto;height:calc(66px + env(safe-area-inset-bottom));padding:0 8px env(safe-area-inset-bottom);border:0;border-top:1px solid var(--line-soft);background:var(--tab-glass);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}.brand,.ver,.foot{display:none}.nav{height:66px;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));align-items:stretch}.nav button{min-width:0;width:auto;height:66px;margin:0;padding:7px 2px 6px;border-radius:0;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:3px;text-align:center;color:var(--muted);font-size:11px;line-height:1.15;background:transparent}.nav button:hover{background:transparent}.nav button.active{background:transparent;color:#187ee8;box-shadow:none}.nav-icon{display:block;font-size:21px;line-height:22px;font-weight:500}.main{margin:0;min-width:0}.top{position:sticky;z-index:4;top:0;height:50px;padding:0 14px;justify-content:space-between;background:var(--glass);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}.mobile-brand{display:block;max-width:70%}.user{font-size:12px;color:var(--muted)}.content{padding:12px 12px calc(84px + env(safe-area-inset-bottom))}.page-with-fabs{min-height:calc(100dvh - 146px);padding-bottom:310px}.page-with-fabs>.panel{margin-top:0;padding:0;border:0;background:transparent}.cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.card{min-height:116px;padding:13px}.card h3{margin-bottom:10px;font-size:12px}.big{font-size:19px;overflow-wrap:anywhere}.bar{margin-top:11px}.panel{margin-top:12px;padding:12px;border-radius:8px}.panel h2{font-size:18px;margin-bottom:12px}.toolbar{align-items:stretch;flex-wrap:wrap;gap:8px;margin-bottom:12px}.toolbar h2{width:100%;margin:0!important}.toolbar button{min-height:42px;flex:1;padding:9px 8px}.grid{grid-template-columns:1fr;gap:0}.field>.actions{display:grid;grid-template-columns:1fr auto;align-items:stretch}.field>.actions button{min-height:44px}.rule-grid{grid-template-columns:1fr;gap:12px}.rule-card{padding:15px;border-color:var(--item-border);background:var(--item-bg);box-shadow:0 8px 22px rgba(0,0,0,.2)}.rule-card .actions{display:grid;grid-template-columns:1fr 1fr;gap:10px}.rule-card .actions button{min-height:40px}.chart-svg{height:230px}.chart-label{font-size:20px}.chart-axis-title{font-size:21px}.rule-table-wrap{border:0;overflow:visible}.table,.table tbody,.table tr,.table td{display:block;width:100%}.table thead{display:none}.table tbody{display:grid;gap:12px}.table tr{padding:14px;border:1px solid var(--item-border);border-radius:8px;background:var(--item-bg);box-shadow:0 8px 22px rgba(0,0,0,.2)}.table td{min-height:35px;padding:7px 0;border:0;display:grid;grid-template-columns:minmax(88px,36%) minmax(0,1fr);gap:12px;align-items:center;text-align:right;font-weight:600;overflow-wrap:anywhere}.table td:before{content:attr(data-label);color:var(--muted);font-size:12px;font-weight:500;text-align:left}.table td.actions{display:flex;justify-content:flex-end;flex-wrap:wrap;padding-top:12px;border-top:1px solid var(--line-soft);margin-top:6px}.table td.actions:before{margin-right:auto}.table td.actions button{min-height:40px}.table td[colspan]{display:block;text-align:center;color:var(--muted)}.table td[colspan]:before{display:none}.desktop-rate-cell,.desktop-rate-card{display:none!important}.mobile-rate-cell{display:grid!important}.mobile-rate-card{display:block!important}.probe-pill{margin-left:auto}.fab-stack{right:14px;bottom:calc(80px + env(safe-area-inset-bottom));gap:9px}.fab{min-width:104px;height:44px;border-radius:22px;padding:0 13px}.dialog{width:calc(100vw - 24px);max-width:none;max-height:calc(100dvh - 28px);padding:16px;border-radius:9px;overscroll-behavior:contain}.dialog.trace-dialog,.dialog.rules-dialog{width:calc(100vw - 16px)}.dialog h2{font-size:20px;margin-top:0}.dialog-actions{position:sticky;bottom:-16px;margin:16px -16px -16px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));display:flex;justify-content:flex-end;gap:9px;background:var(--panel2);border-top:1px solid var(--line)}.dialog-actions button{min-width:92px;min-height:42px}.trace-output{max-height:58dvh;padding:10px;font-size:11px}.field input,.field select,.field textarea{font-size:16px;min-height:44px}.field textarea{min-height:88px}.firewall-check{min-height:46px}.toast{left:12px;right:12px;top:auto;bottom:calc(78px + env(safe-area-inset-bottom));max-width:none}.theme-switch{display:grid;width:100%}.theme-switch button{min-width:0}.config-actions{display:grid;grid-template-columns:1fr 1fr}.drop-zone{min-height:136px}.import-summary.show{grid-template-columns:1fr}.import-note{grid-column:auto}.login{min-height:100dvh;height:auto;padding:18px}.login form{width:100%;max-width:360px;padding:22px}.pill{max-width:100%;overflow-wrap:anywhere}.content>.panel:first-child{margin-top:0}
+body{font-size:14px;overflow-x:hidden}.app{display:block;min-height:100dvh}.side{position:fixed;z-index:8;inset:auto 0 0 0;width:auto;height:calc(66px + env(safe-area-inset-bottom));padding:0 8px env(safe-area-inset-bottom);border:0;border-top:1px solid var(--line-soft);background:var(--tab-glass);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}.brand,.ver,.foot{display:none}.nav{height:66px;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));align-items:stretch}.nav:has([data-users-nav]){grid-template-columns:repeat(6,minmax(0,1fr))}.nav button{min-width:0;width:auto;height:66px;margin:0;padding:7px 2px 6px;border-radius:0;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:3px;text-align:center;color:var(--muted);font-size:11px;line-height:1.15;background:transparent}.nav button:hover{background:transparent}.nav button.active{background:transparent;color:#187ee8;box-shadow:none}.nav-icon{display:block;font-size:21px;line-height:22px;font-weight:500}.main{margin:0;min-width:0}.top{position:sticky;z-index:4;top:0;height:50px;padding:0 14px;justify-content:space-between;background:var(--glass);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}.mobile-brand{display:block;max-width:70%}.user{font-size:12px;color:var(--muted)}.content{padding:12px 12px calc(84px + env(safe-area-inset-bottom))}.page-with-fabs{min-height:calc(100dvh - 146px);padding-bottom:310px}.page-with-fabs>.panel{margin-top:0;padding:0;border:0;background:transparent}.cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.card{min-height:116px;padding:13px}.card h3{margin-bottom:10px;font-size:12px}.big{font-size:19px;overflow-wrap:anywhere}.bar{margin-top:11px}.panel{margin-top:12px;padding:12px;border-radius:8px}.panel h2{font-size:18px;margin-bottom:12px}.toolbar{align-items:stretch;flex-wrap:wrap;gap:8px;margin-bottom:12px}.toolbar h2{width:100%;margin:0!important}.toolbar button{min-height:42px;flex:1;padding:9px 8px}.grid{grid-template-columns:1fr;gap:0}.field>.actions{display:grid;grid-template-columns:1fr auto;align-items:stretch}.field>.actions button{min-height:44px}.rule-grid{grid-template-columns:1fr;gap:12px}.rule-card{padding:15px;border-color:var(--item-border);background:var(--item-bg);box-shadow:0 8px 22px rgba(0,0,0,.2)}.rule-card .actions{display:grid;grid-template-columns:1fr 1fr;gap:10px}.rule-card .actions button{min-height:40px}.chart-svg{height:230px}.chart-label{font-size:20px}.chart-axis-title{font-size:21px}.rule-table-wrap{max-width:100%;border:0;overflow:visible}.table,.table tbody,.table tr,.table td{display:block;width:100%;max-width:100%}.table thead{display:none}.table tbody{display:grid;gap:12px}.table tr{padding:14px;border:1px solid var(--item-border);border-radius:8px;background:var(--item-bg);box-shadow:0 8px 22px rgba(0,0,0,.2)}.table td{min-height:35px;padding:7px 0;border:0;display:grid;grid-template-columns:minmax(88px,36%) minmax(0,1fr);gap:12px;align-items:center;text-align:right;font-weight:600;overflow-wrap:anywhere}.table td:before{content:attr(data-label);color:var(--muted);font-size:12px;font-weight:500;text-align:left}.table td.actions{display:flex;justify-content:flex-end;flex-wrap:wrap;padding-top:12px;border-top:1px solid var(--line-soft);margin-top:6px}.table td.actions:before{margin-right:auto}.table td.actions button{min-height:40px}.table td[colspan]{display:block;text-align:center;color:var(--muted)}.table td[colspan]:before{display:none}.desktop-rate-cell,.desktop-rate-card{display:none!important}.mobile-rate-cell{display:grid!important}.mobile-rate-card{display:block!important}.probe-pill{margin-left:auto}.fab-stack{right:14px;bottom:calc(80px + env(safe-area-inset-bottom));gap:9px}.fab{min-width:104px;height:44px;border-radius:22px;padding:0 13px}.dialog{width:calc(100vw - 24px);max-width:none;max-height:calc(100dvh - 28px);padding:16px;border-radius:9px;overscroll-behavior:contain}.dialog.trace-dialog,.dialog.rules-dialog{width:calc(100vw - 16px)}.dialog h2{font-size:20px;margin-top:0}.dialog-actions{position:sticky;bottom:-16px;margin:16px -16px -16px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));display:flex;justify-content:flex-end;gap:9px;background:var(--panel2);border-top:1px solid var(--line)}.dialog-actions button{min-width:92px;min-height:42px}.trace-output{max-height:58dvh;padding:10px;font-size:11px}.field input,.field select,.field textarea{font-size:16px;min-height:44px}.field textarea{min-height:88px}.firewall-check{min-height:46px}.toast{left:12px;right:12px;top:auto;bottom:calc(78px + env(safe-area-inset-bottom));max-width:none}.theme-switch{display:grid;width:100%}.theme-switch button{min-width:0}.config-actions{display:grid;grid-template-columns:1fr 1fr}.drop-zone{min-height:136px}.import-summary.show{grid-template-columns:1fr}.import-note{grid-column:auto}.login{min-height:100dvh;height:auto;padding:18px}.login form{width:100%;max-width:360px;padding:22px}.pill{max-width:100%;overflow-wrap:anywhere}.content>.panel:first-child{margin-top:0}
 .chart-pair{grid-template-columns:1fr;gap:0}.chart-panel-head{display:block}.bandwidth-live{justify-content:flex-start;margin:-4px 0 8px}.bandwidth-interface{text-align:left}.chart-legend{justify-content:flex-start}
 .sort-strip,.sort-strip.grid-sort{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.sort-strip-label{grid-column:1/-1}.sort-strip button{min-height:36px}
 .chart-svg{height:auto}.chart-label{font-size:11px}.chart-axis-title{font-size:12px}
 .update-section{padding:14px}.update-section-head{display:grid;grid-template-columns:1fr;gap:14px}.update-section-head button{width:100%;min-height:44px}.update-dialog{width:calc(100vw - 24px)}.update-dialog .dialog-actions{position:static;margin:18px 0 0;padding:0;border:0;background:transparent}.update-dialog .dialog-actions button{width:100%}
 .policy-section{padding:13px;margin-top:14px}.policy-summary{min-width:0}.policy-summary-row{gap:8px}.policy-toggle{min-height:46px}.rule-card .policy-badge{margin-top:4px}
 .rule-groups{gap:12px}.rule-group-toggle{min-height:58px;padding:9px 12px}.rule-group-title{display:grid;gap:1px}.rule-group-title strong{font-size:14px}.rule-group-ip{font-size:12px}.rule-group-count{font-size:11px}.rule-group .rule-grid{padding:12px}.rule-group .table tbody{padding:12px}.rule-group .table tr{box-shadow:none}
+.users-table{max-width:100%}.users-table td.actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;justify-content:stretch}.users-table td.actions:before{grid-column:1/-1}.users-table td.actions button{width:100%;min-width:0;padding:9px 4px;white-space:nowrap}
 }
 @media(max-width:760px){.top{z-index:9}.user-menu summary{font-size:12px;color:var(--muted)}.user-menu-popover{position:fixed;top:47px;right:10px;width:min(210px,calc(100vw - 20px))}}
 </style></head><body><div id="root"></div><script>
@@ -2494,8 +2533,8 @@ async function exportConfig(btn){await runAction(btn,async()=>{let headers={},to
 function openConfigImport(){state.importConfig=null;let layer=modal(`<h2>导入配置</h2><p class=dialog-copy>配置将追加到当前 VPS，现有主机和转发不会被覆盖。</p><input id=configFile type=file accept=".nftm,application/x-nft-manager-config" hidden><div class=drop-zone role=button tabindex=0><div><strong data-drop-title>选择或拖入 .nftm 配置文件</strong><small data-drop-detail>点击打开电脑文件选择器，最大 5 MB</small></div></div><div class=import-summary aria-live=polite><div><span class=muted>文件大小</span><b data-import-size>-</b></div><div><span class=muted>目标主机</span><b data-import-targets>-</b></div><div><span class=muted>转发规则</span><b data-import-rules>-</b></div><div class=import-note data-import-note></div></div><div class=dialog-actions><button class=ghost data-cancel>取消</button><button class=primary data-confirm disabled>确认导入</button></div>`),input=layer.querySelector('#configFile'),drop=layer.querySelector('.drop-zone');let choose=()=>{input.value='';input.click()};drop.addEventListener('click',choose);drop.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();choose()}});input.addEventListener('change',()=>inspectConfigFile(input.files?.[0],layer));for(let name of ['dragenter','dragover'])drop.addEventListener(name,e=>{e.preventDefault();drop.classList.add('dragging')});for(let name of ['dragleave','drop'])drop.addEventListener(name,e=>{e.preventDefault();drop.classList.remove('dragging')});drop.addEventListener('drop',e=>inspectConfigFile(e.dataTransfer?.files?.[0],layer));layer.querySelector('[data-cancel]').onclick=()=>{state.importConfig=null;layer.remove()};layer.querySelector('[data-confirm]').onclick=e=>confirmConfigImport(e.currentTarget,layer)}
 async function inspectConfigFile(file,layer){if(!file||!layer?.isConnected)return;clearModalError();state.importConfig=null;let confirm=layer.querySelector('[data-confirm]'),drop=layer.querySelector('.drop-zone'),title=layer.querySelector('[data-drop-title]'),detail=layer.querySelector('[data-drop-detail]'),summary=layer.querySelector('.import-summary');confirm.disabled=true;summary.classList.remove('show');drop.classList.remove('ready');try{if(!file.name.toLowerCase().endsWith('.nftm'))throw new Error('请选择 .nftm 配置文件');if(file.size>5*1024*1024)throw new Error('配置文件不能超过 5 MB');title.textContent=file.name;detail.textContent='正在解析配置...';let content=await file.text(),preview=await api('/api/config/import/preview',{method:'POST',body:JSON.stringify({content}),timeout:15000});if(!layer.isConnected)return;state.importConfig={name:file.name,size:file.size,content,preview};layer.querySelector('[data-import-size]').textContent=fmt(file.size);layer.querySelector('[data-import-targets]').textContent=preview.targetCount;layer.querySelector('[data-import-rules]').textContent=preview.ruleCount;let notes=[`预计新增 ${preview.addTargetCount} 台主机、${preview.addRuleCount} 条转发`];if(preview.skippedRuleCount)notes.push(`${preview.skippedRuleCount} 条入口端口冲突将跳过${preview.skippedPorts?.length?'（'+preview.skippedPorts.join(', ')+'）':''}`);if(preview.renamedHostCount)notes.push(`${preview.renamedHostCount} 个重名主机将自动改名`);layer.querySelector('[data-import-note]').textContent=notes.join('；');summary.classList.add('show');drop.classList.add('ready');detail.textContent='解析完成，确认后才会写入当前 VPS';confirm.disabled=false}catch(e){detail.textContent='文件解析失败，请重新选择';setModalError(msg(e));if(e.status===401){layer.remove();expireSession()}}}
 async function confirmConfigImport(btn,layer){if(!state.importConfig)return;await runAction(btn,async()=>{let result=await api('/api/config/import',{method:'POST',body:JSON.stringify({content:state.importConfig.content}),timeout:60000});state.importConfig=null;layer.remove();await load();let text=`已新增 ${result.addedTargets} 台主机、${result.addedRules} 条转发`;if(result.skippedRules)text+=`，跳过 ${result.skippedRules} 条冲突规则`;toast(text,'success')})}
-function openAccount(){document.querySelector('.user-menu')?.removeAttribute('open');let username=esc(state.data?.username||'admin');modal(`<h2>修改用户名和密码</h2><p class=dialog-copy>修改成功后会退出当前账号，请使用新账号重新登录。</p><div class=field><label>当前密码</label><input id=oldp type=password autocomplete=current-password autofocus></div><div class=field><label>新用户名</label><input id=newu maxlength=32 autocomplete=username value="${username}"></div><div class=field><label>新密码（留空表示不修改）</label><input id=newp type=password minlength=4 autocomplete=new-password></div><div class=field><label>确认新密码</label><input id=confirmp type=password autocomplete=new-password></div><div class=dialog-actions><button class=ghost onclick="this.closest('.modal').remove()">取消</button><button class=primary onclick="saveAccount(this)">保存</button></div>`)}
-async function saveAccount(btn){let layer=btn.closest('.modal'),oldPassword=layer.querySelector('#oldp').value,newUsername=layer.querySelector('#newu').value.trim(),newPassword=layer.querySelector('#newp').value,confirmPassword=layer.querySelector('#confirmp').value;if(newPassword!==confirmPassword){setModalError('两次输入的新密码不一致',layer);return}await runAction(btn,async()=>{await api('/api/account',{method:'POST',body:JSON.stringify({oldPassword,newUsername,newPassword})});layer.remove();expireSession();toast('账号已修改，请重新登录','success')})}
+function openAccount(){document.querySelector('.user-menu')?.removeAttribute('open');let username=esc(state.data?.username||'admin'),admin=state.data?.role==='admin',nameField=admin?`<div class=field><label>新用户名</label><input id=newu maxlength=32 autocomplete=username value="${username}"></div>`:`<p class=dialog-copy>用户名：${username}</p>`;modal(`<h2>${admin?'修改用户名和密码':'修改密码'}</h2><p class=dialog-copy>修改成功后会退出当前账号，请使用新密码重新登录。</p><div class=field><label>当前密码</label><input id=oldp type=password autocomplete=current-password autofocus></div>${nameField}<div class=field><label>新密码</label><input id=newp type=password minlength=4 autocomplete=new-password></div><div class=field><label>确认新密码</label><input id=confirmp type=password autocomplete=new-password></div><div class=dialog-actions><button class=ghost onclick="this.closest('.modal').remove()">取消</button><button class=primary onclick="saveAccount(this)">保存</button></div>`)}
+async function saveAccount(btn){let layer=btn.closest('.modal'),oldPassword=layer.querySelector('#oldp').value,newUsername=layer.querySelector('#newu')?.value.trim()||state.data.username,newPassword=layer.querySelector('#newp').value,confirmPassword=layer.querySelector('#confirmp').value;if(newPassword!==confirmPassword){setModalError('两次输入的新密码不一致',layer);return}await runAction(btn,async()=>{await api('/api/account',{method:'POST',body:JSON.stringify({oldPassword,newUsername,newPassword})});layer.remove();expireSession();toast('账号已修改，请重新登录','success')})}
 async function logout(){document.querySelector('.user-menu')?.removeAttribute('open');try{await api('/api/logout',{method:'POST',body:'{}',timeout:5000})}catch(e){}finally{expireSession();toast('已退出登录','success')}}
 async function boot(){try{let publicSettings=await api('/api/public-settings');state.publicTitle=publicSettings.panelTitle||'nft-manager';document.title=state.publicTitle}catch(e){}if(authToken()){loading();load()}else login()}
 async function pollDashboard(){if(!state.data||!authToken()||state.view!=='dash'||document.hidden||state.dashboardPollBusy)return;state.dashboardPollBusy=true;try{await load()}finally{state.dashboardPollBusy=false}}
@@ -2503,8 +2542,9 @@ function syncDashboardPoll(){let seconds=Math.min(300,Math.max(2,Number(state.da
 const originalRender=render;function syncUserNav(){let nav=document.querySelector('.nav');if(!nav)return;let old=nav.querySelector('[data-users-nav]');if(state.data?.role==='admin'){if(!old){let b=document.createElement('button');b.dataset.usersNav='1';b.className=state.view==='users'?'active':'';b.onclick=()=>navTo('users');b.innerHTML='<span class=nav-icon aria-hidden=true>♙</span><span>管理用户</span>';nav.appendChild(b)}}else if(old)old.remove()}
 function openUser(user={}){let layer=modal(`<h2>${user.id?'编辑子用户':'创建子用户'}</h2><div class=field><label>用户名</label><input id=userName maxlength=32 value="${esc(user.username||'')}"></div><div class=field><label>密码${user.id?'（留空不修改）':''}</label><input id=userPassword type=password minlength=4></div><div class=field><label>规则条数上限（0为不限）</label><input id=userRuleLimit type=number min=0 value="${Number(user.ruleLimit||0)}"></div><div class=field><label>流量额度（GB，0为不限）</label><input id=userTrafficLimit type=number min=0 step=.01 value="${user.trafficLimit?Number(user.trafficLimit)/1073741824:0}"></div><div class=field><label>重置日（每月1-31日）</label><input id=userResetDay type=number min=1 max=31 value="${Number(user.resetDay||1)}"></div><div class=field><label>到期日（留空为长期）</label><input id=userExpires type=date value="${user.expiresAt?dateInputValue(user.expiresAt).slice(0,10):''}"></div><div class=dialog-actions><button class=ghost onclick="this.closest('.modal').remove()">取消</button><button class=primary onclick="saveUser(this,'${user.id||''}')">保存</button></div>`);return layer}
 async function saveUser(btn,id){let l=btn.closest('.modal'),d=l.querySelector('#userExpires').value;await runAction(btn,async()=>{await api('/api/users/save',{method:'POST',body:JSON.stringify({id,username:l.querySelector('#userName').value,password:l.querySelector('#userPassword').value,ruleLimit:l.querySelector('#userRuleLimit').value,trafficLimit:l.querySelector('#userTrafficLimit').value,resetDay:l.querySelector('#userResetDay').value,expiresAt:d?Math.floor(new Date(d+'T23:59:59+08:00').getTime()/1000):0})});l.remove();state.users=null;await load();toast('用户已保存','success')})}
-async function viewUser(id){let d=await api('/api/users/detail',{method:'POST',body:JSON.stringify({id})}),s=d.summary;modal(`<h2>用户详情：${esc(d.user.username)}</h2><p>规则：${s.ruleCount} / ${s.ruleLimit||'不限'}</p><p>流量：${fmt(s.trafficUsed)} / ${s.trafficLimit?fmt(s.trafficLimit):'不限'}</p><p>到期日：${s.expiresAt?policyDate(s.expiresAt):'长期'}</p><h3>转发规则</h3>${s.rules.map(r=>`<p>${esc(r.alias||'')}：${r.lport} → ${r.ip}:${r.dport}</p>`).join('')||'<p class=muted>暂无规则</p>'}<div class=dialog-actions><button class=primary onclick="this.closest('.modal').remove()">关闭</button></div>`)}
-const baseRender=render;render=function(){syncUserNav();if(state.view==='users'&&state.data?.role==='admin'){if(!state.users){api('/api/users').then(x=>{state.users=x.users||[];render()});return}let rows=state.users.filter(u=>u.role==='user').map(u=>`<tr><td>${esc(u.username)}</td><td>${u.enabled?'正常':'已停用'}</td><td>${u.ruleLimit||'不限'}</td><td>${u.trafficLimit?fmt(u.trafficLimit):'不限'}</td><td>${u.expiresAt?policyDate(u.expiresAt):'长期'}</td><td><button onclick='openUser(${JSON.stringify(u)})'>编辑</button><button onclick="viewUser('${u.id}')">详情</button></td></tr>`).join('');return shell(`<div class=panel><h2>管理用户</h2><button class=primary onclick="openUser()">创建子用户</button><div class=table-wrap><table class=table><thead><tr><th>用户名</th><th>状态</th><th>规则上限</th><th>流量额度</th><th>到期日</th><th>操作</th></tr></thead><tbody>${rows||'<tr><td colspan=6 class=muted>暂无子用户</td></tr>'}</tbody></table></div></div>`)}return baseRender()};
+async function viewUser(id){let d=await api('/api/users/detail',{method:'POST',body:JSON.stringify({id})}),s=d.summary,hosts=s.targets.map(t=>`<p>${esc(t.alias)}：${esc(t.ip)}</p>`).join('')||'<p class=muted>暂无主机</p>';modal(`<h2>用户详情：${esc(d.user.username)}</h2><p>规则：${s.ruleCount} / ${s.ruleLimit||'不限'}</p><p>流量：${fmt(s.trafficUsed)} / ${s.trafficLimit?fmt(s.trafficLimit):'不限'}</p><p>到期日：${s.expiresAt?policyDate(s.expiresAt):'长期'}</p><h3>主机</h3>${hosts}<h3>转发规则</h3>${s.rules.map(r=>`<p>${esc(r.alias||'')}：${r.lport} → ${r.ip}:${r.dport}</p>`).join('')||'<p class=muted>暂无规则</p>'}<div class=dialog-actions><button class=primary onclick="this.closest('.modal').remove()">关闭</button></div>`)}
+function deleteUser(id,name){confirmDialog('删除子用户',`确认删除 ${name} 及其全部主机和转发？此操作不能恢复。`,async()=>{await api('/api/users/delete',{method:'POST',body:JSON.stringify({id})});state.users=null;await load();toast('子用户及其资源已删除','success')})}
+const baseRender=render;render=function(){syncUserNav();if(state.view==='users'&&state.data?.role==='admin'){if(!state.users){api('/api/users').then(x=>{state.users=x.users||[];render()});return}let rows=state.users.filter(u=>u.role==='user').map(u=>`<tr><td data-label="用户名">${esc(u.username)}</td><td data-label="状态">${u.enabled?'正常':'已停用'}</td><td data-label="规则上限">${u.ruleLimit||'不限'}</td><td data-label="流量额度">${u.trafficLimit?fmt(u.trafficLimit):'不限'}</td><td data-label="到期日">${u.expiresAt?policyDate(u.expiresAt):'长期'}</td><td data-label="操作" class=actions><button onclick='openUser(${JSON.stringify(u)})'>编辑</button><button onclick="viewUser('${u.id}')">详情</button><button class=danger onclick="deleteUser('${u.id}',${JSON.stringify(u.username)})">删除</button></td></tr>`).join('');return shell(`<div class=panel><h2>管理用户</h2><button class=primary onclick="openUser()">创建子用户</button><div class=rule-table-wrap><table class="table users-table"><thead><tr><th>用户名</th><th>状态</th><th>规则上限</th><th>流量额度</th><th>到期日</th><th>操作</th></tr></thead><tbody>${rows||'<tr><td colspan=6 class=muted>暂无子用户</td></tr>'}</tbody></table></div></div>`)}return baseRender()};
 const originalMenuSync=syncUserNav;syncUserNav=function(){originalMenuSync();if(state.data?.role!=='admin'){document.querySelectorAll('.nav button').forEach(b=>{let label=(b.textContent||'').trim();if(label==='防火墙'||label==='设置'||label==='管理用户')b.remove()});if(['firewall','settings','users'].includes(state.view)){state.view='dash';localStorage.setItem('nft_manager_view','dash')}}};const renderWithNav=render;render=function(){renderWithNav();setTimeout(syncUserNav,0)};function navTo(v){nav(v)}
 const originalShell=shell;shell=function(content){let result=originalShell(content);if(state.data?.role!=='admin'){document.querySelectorAll('.nav button').forEach((b,i)=>{if(i>=3)b.remove()})}return result};boot();
 document.addEventListener('click',event=>{let menu=document.querySelector('.user-menu[open]');if(menu&&!menu.contains(event.target))menu.removeAttribute('open')});
@@ -2635,11 +2675,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "仅管理员可以执行此操作"}, 403)
                 return
             if path == "/api/account":
-                set_account(
-                    data.get("oldPassword", ""),
-                    data.get("newUsername", ""),
-                    data.get("newPassword", ""),
-                )
+                if user_is_admin(username):
+                    set_account(
+                        data.get("oldPassword", ""),
+                        data.get("newUsername", ""),
+                        data.get("newPassword", ""),
+                    )
+                else:
+                    set_user_password(username, data.get("oldPassword", ""), data.get("newPassword", ""))
                 self.send_json(
                     {"ok": True},
                     headers={"Set-Cookie": "sid=; Max-Age=0; HttpOnly; Path=/; SameSite=Lax"},
@@ -2681,13 +2724,18 @@ class Handler(BaseHTTPRequestHandler):
                 old = normalize_host(data.get("oldIp", ""))
                 if not alias or not ip:
                     raise ValueError("主机别名无效，或主机不是有效的 IPv4 地址/域名")
+                if old:
+                    require_target_owner(username, [old])
                 others = [t for t in targets if t["ip"] != old]
                 if any(t["ip"] == ip for t in others):
                     raise ValueError("目标主机已存在")
                 if any(t["alias"] == alias for t in others):
                     raise ValueError("别名已存在")
                 write_targets(others + [{"alias": alias, "ip": ip}])
-                set_resource_owner("targets", ip, username)
+                owners = read_owners()
+                target_owner = owners.setdefault("targets", {}).pop(old, username) if old else username
+                owners["targets"][ip] = target_owner
+                save_owners(owners)
                 if old and old != ip:
                     rules = parse_rules()
                     changed = False
@@ -2699,20 +2747,32 @@ class Handler(BaseHTTPRequestHandler):
                         write_rules(rules)
                         reload_rules()
             elif path == "/api/targets/trace":
+                require_target_owner(username, [data.get("ip")])
                 self.send_json({"output": nexttrace_route(data.get("ip", ""))})
                 return
             elif path == "/api/targets/latency":
-                self.send_json({"results": target_latency_checks(data.get("ip"))})
+                ip = data.get("ip")
+                if ip:
+                    require_target_owner(username, [ip])
+                results = target_latency_checks(ip)
+                if not user_is_admin(username):
+                    results = {key: value for key, value in results.items() if resource_owner("targets", key) == username}
+                self.send_json({"results": results})
                 return
             elif path == "/api/targets/delete":
-                ip = data.get("ip")
+                ip = normalize_host(data.get("ip", ""))
+                require_target_owner(username, [ip])
                 if any(r["ip"] == ip for r in parse_rules()):
                     raise ValueError("该主机仍有转发规则，请先删除规则")
                 write_targets([t for t in read_targets() if t["ip"] != ip])
+                owners = read_owners()
+                owners.setdefault("targets", {}).pop(ip, None)
+                save_owners(owners)
             elif path == "/api/rules/add":
                 add_rules(data, username)
             elif path == "/api/rules/update":
                 require_rule_owner(username, [data.get("oldLport")])
+                require_target_owner(username, [data.get("ip")])
                 update_rule(data)
             elif path == "/api/rules/delete":
                 require_rule_owner(username, data.get("lports", []))
@@ -2724,7 +2784,13 @@ class Handler(BaseHTTPRequestHandler):
                 require_rule_owner(username, [data.get("lport")])
                 reset_rule_period(data)
             elif path == "/api/rules/connectivity":
-                self.send_json({"results": rule_connectivity_checks(data.get("lport"))})
+                lport = data.get("lport")
+                if lport is not None:
+                    require_rule_owner(username, [lport])
+                results = rule_connectivity_checks(lport)
+                if not user_is_admin(username):
+                    results = {key: value for key, value in results.items() if resource_owner("rules", key) == username}
+                self.send_json({"results": results})
                 return
             elif path == "/api/firewall/add":
                 add_firewall_port(data.get("port", 0), data.get("protocol", "tcp+udp"), data.get("label", "手动开放"))
@@ -2745,8 +2811,8 @@ def traffic_sampler_loop():
         time.sleep(RULE_COUNTER_SAMPLE_INTERVAL)
         try:
             counters, _ = nft_counters()
-            enforce_rule_policies(counters=counters)
             enforce_user_limits(counters=counters)
+            enforce_rule_policies(counters=counters)
         except Exception:
             pass
 
