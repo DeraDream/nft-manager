@@ -59,7 +59,7 @@ MAX_BATCH_RULES = int(os.environ.get("NFT_MANAGER_MAX_BATCH", "1000"))
 MAX_CONFIG_BYTES = 5 * 1024 * 1024
 MAX_CONFIG_RULES = 10000
 SESSION_MAX_AGE = 86400
-WEB_PANEL_VERSION = "3.61"
+WEB_PANEL_VERSION = "3.62"
 MANAGER_SCRIPT = os.environ.get("NFT_MANAGER_SCRIPT", "/opt/nft-manager/nft.sh")
 FIREWALL_LOCK = threading.Lock()
 STATS_LOCK = threading.Lock()
@@ -823,6 +823,24 @@ def counter_bytes(counter):
     }
 
 
+def rule_counter_bytes(counters, rule):
+    """Return a rule's counters, including stats from earlier target IPs.
+
+    nft counters are keyed by local port, target IP and target port.  Editing a
+    target changes that key, but the local port (and therefore its owner) stays
+    the same.  User quota baselines can include the old key, so summing only
+    the current key makes the apparent total fall below its baseline.
+    """
+    prefix = f"{rule['lport']}|"
+    total = {"upload": 0, "download": 0}
+    for key, counter in counters.items():
+        if str(key).startswith(prefix):
+            values = counter_bytes(counter)
+            total["upload"] += values["upload"]
+            total["download"] += values["download"]
+    return total
+
+
 def forward_firewall_ports():
     return {
         item["port"]
@@ -1204,7 +1222,7 @@ def user_is_admin(username):
 def user_resource_summary(username, counters=None):
     rules, targets = filter_resources(username)
     counters = counters or nft_counters()[0]
-    total = sum(sum(counter_bytes(counters.get(rule_counter_key(r), {})).values()) for r in rules)
+    total = sum(sum(rule_counter_bytes(counters, r).values()) for r in rules)
     user = current_user(username) or {}
     used = max(0, total - int(user.get("trafficBaseline", 0) or 0))
     return {"rules": rules, "targets": targets, "ruleCount": len(rules), "targetCount": len(targets), "trafficUsed": used, "trafficLimit": int(user.get("trafficLimit", 0) or 0), "ruleLimit": int(user.get("ruleLimit", 0) or 0), "resetDay": int(user.get("resetDay", 1) or 1), "expiresAt": int(user.get("expiresAt", 0) or 0), "enabled": bool(user.get("enabled", True))}
@@ -1244,7 +1262,10 @@ def save_subuser(payload, existing_id=None):
     user = next((u for u in users if u.get("id") == existing_id), None) if existing_id else None
     if user is None:
         salt, digest = password_hash(password)
-        user = {"id": secrets.token_hex(8), "username": username, "salt": salt, "digest": digest, "role": "user", "enabled": True, "ruleLimit": rule_limit, "trafficLimit": int(traffic_limit * 1024 ** 3), "trafficUsed": 0, "trafficBaseline": 0, "resetDay": reset_day, "expiresAt": int(payload.get("expiresAt", 0) or 0)}
+        # A newly created account starts its quota period immediately.  Without
+        # this marker the first sampler run treats it as a monthly reset and
+        # moves the baseline to all traffic already transferred by the user.
+        user = {"id": secrets.token_hex(8), "username": username, "salt": salt, "digest": digest, "role": "user", "enabled": True, "ruleLimit": rule_limit, "trafficLimit": int(traffic_limit * 1024 ** 3), "trafficUsed": 0, "trafficBaseline": 0, "lastResetCycle": datetime.now(POLICY_TIMEZONE).strftime("%Y-%m"), "resetDay": reset_day, "expiresAt": int(payload.get("expiresAt", 0) or 0)}
         users.append(user)
     else:
         previous_reset_day = int(user.get("resetDay", 1) or 1)
@@ -2042,7 +2063,7 @@ def enforce_rule_policies(counters=None, now=None):
             owner_user = None if owner_name == "admin" else current_user(owner_name)
             if owner_user and owner_user.get("role") != "admin":
                 owner_rules = [item for item in rules if resource_owner("rules", item["lport"]) == owner_name]
-                owner_total = sum(sum(counter_bytes(counters.get(rule_counter_key(item), {})).values()) for item in owner_rules)
+                owner_total = sum(sum(rule_counter_bytes(counters, item).values()) for item in owner_rules)
                 owner_used = max(0, owner_total - int(owner_user.get("trafficBaseline", 0) or 0))
                 user_limited = int(owner_user.get("trafficLimit", 0) or 0) > 0 and owner_used >= int(owner_user.get("trafficLimit", 0) or 0)
                 user_expired = int(owner_user.get("expiresAt", 0) or 0) > 0 and int(owner_user.get("expiresAt", 0)) <= now
@@ -2079,7 +2100,7 @@ def enforce_user_limits(counters=None, now=None):
         reset_day = max(1, min(31, int(user.get("resetDay", 1) or 1)))
         cycle = datetime.fromtimestamp(now, POLICY_TIMEZONE).strftime("%Y-%m")
         own = [r for r in rules if resource_owner("rules", r["lport"]) == user.get("username")]
-        total_used = sum(sum(counter_bytes(counters.get(rule_counter_key(r), {})).values()) for r in own)
+        total_used = sum(sum(rule_counter_bytes(counters, r).values()) for r in own)
         if current_day >= reset_day and user.get("lastResetCycle") != cycle:
             user["trafficBaseline"] = total_used; user["trafficUsed"] = 0; user["lastResetCycle"] = cycle
         used = max(0, total_used - int(user.get("trafficBaseline", 0) or 0))
@@ -2160,7 +2181,7 @@ def add_rules(payload, owner="admin"):
         traffic_limit = int(user.get("trafficLimit", 0) or 0)
         if traffic_limit:
             counters, _ = nft_counters()
-            total_used = sum(sum(counter_bytes(counters.get(rule_counter_key(rule), {})).values()) for rule in existing if resource_owner("rules", rule["lport"]) == owner)
+            total_used = sum(sum(rule_counter_bytes(counters, rule).values()) for rule in existing if resource_owner("rules", rule["lport"]) == owner)
             account = current_user(owner) or {}
             used = max(0, total_used - int(account.get("trafficBaseline", 0) or 0))
             if used >= traffic_limit:

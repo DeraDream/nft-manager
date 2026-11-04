@@ -1,6 +1,8 @@
 import os
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 import web_panel as panel
 
@@ -24,6 +26,21 @@ class UserTests(unittest.TestCase):
         for name, value in self.paths.items():
             setattr(panel, name, value)
         self.temp.cleanup()
+
+    def test_subuser_traffic_includes_historical_target_counters(self):
+        rule = {"lport": 21001, "ip": "198.51.100.11", "dport": 21001, "enabled": True}
+        panel.set_resource_owner("rules", rule["lport"], "child")
+        user = panel.current_user("child")
+        user["trafficBaseline"] = 150
+        user["lastResetCycle"] = panel.datetime.now(panel.POLICY_TIMEZONE).strftime("%Y-%m")
+        panel.save_users([next(u for u in panel.read_users() if u["role"] == "admin"), user])
+        counters = {
+            "21001|198.51.100.10|21001": {"upload": {"packets": 1, "bytes": 50}, "download": {"packets": 1, "bytes": 100}},
+            panel.rule_counter_key(rule): {"upload": {"packets": 1, "bytes": 123}, "download": {"packets": 1, "bytes": 456}},
+        }
+        with mock.patch.object(panel, "parse_rules", return_value=[rule]):
+            panel.enforce_user_limits(counters=counters, now=int(time.time()))
+        self.assertEqual(panel.current_user("child")["trafficUsed"], 579)
 
     def test_subuser_password_is_independent(self):
         panel.set_user_password("child", "child-password", "new-password")
