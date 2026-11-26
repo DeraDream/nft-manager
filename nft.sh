@@ -5,11 +5,12 @@
 #
 
 # ============== 常量定义 ==============
-SCRIPT_VERSION="3.62"
-WEB_PANEL_VERSION="3.62"
+SCRIPT_VERSION="3.64"
+WEB_PANEL_VERSION="3.64"
 CONF_DIR="/etc/nftables.d"
 CONF_FILE="${CONF_DIR}/port-forward.conf"
 TARGETS_FILE="${CONF_DIR}/targets.conf"
+OWNERS_FILE="${CONF_DIR}/web-resource-owners.json"
 FIREWALL_CONF="${CONF_DIR}/firewall.conf"
 FIREWALL_PORTS_FILE="${CONF_DIR}/firewall-ports.db"
 FIREWALL_SSH_PORT_FILE="${CONF_DIR}/firewall-ssh-port"
@@ -37,6 +38,7 @@ NEXTTRACE_PROJECT_CDN="https://cdn.jsdelivr.net/gh/DeraDream/nft-manager@main/ve
 NEXTTRACE_RELEASE_BASE="https://github.com/nxtrace/NTrace-core/releases/latest/download"
 WEB_PORT="5555"
 WEB_AUTH_FILE="${CONF_DIR}/web-auth.conf"
+WEB_USERS_FILE="${CONF_DIR}/web-users.json"
 WEB_PANEL_URL="${NFT_MANAGER_WEB_PANEL_URL:-https://cdn.jsdelivr.net/gh/DeraDream/nft-manager@main/web_panel.py}"
 KEEPALIVE_SERVICE_NAME="nft-forward-keepalive.service"
 KEEPALIVE_SERVICE_FILE="/etc/systemd/system/${KEEPALIVE_SERVICE_NAME}"
@@ -550,21 +552,8 @@ init_conf() {
 LOGROTATE
     fi
 
-    # 确保主配置存在且包含 include
-    if [[ ! -f "${MAIN_CONF}" ]]; then
-        # 极简系统可能没有 nftables.conf，创建最小文件确保重启后规则自动加载
-        cat > "${MAIN_CONF}" <<'NFTCONF'
-#!/usr/sbin/nft -f
-flush ruleset
-include "/etc/nftables.d/*.conf"
-NFTCONF
-        info "已创建 ${MAIN_CONF}（系统中不存在该文件）。"
-        log_action "创建 ${MAIN_CONF}"
-    elif ! grep -qF 'include "/etc/nftables.d/*.conf"' "${MAIN_CONF}" 2>/dev/null; then
-        echo 'include "/etc/nftables.d/*.conf"' >> "${MAIN_CONF}"
-        info "已在 ${MAIN_CONF} 中添加 include 指令。"
-        log_action "在 ${MAIN_CONF} 中添加 include 指令"
-    fi
+    # 不接管 /etc/nftables.conf：由管理员自行决定如何持久化转发规则。
+    # 如需 nftables.service 在重启后加载，请自行 include ${CONF_FILE}。
 
     # 如果转发配置文件不存在，创建初始结构
     if [[ ! -f "${CONF_FILE}" ]]; then
@@ -759,19 +748,23 @@ choose_or_input_target_ip() {
 
 load_rules() {
     RULES=()
+    declare -gA RULE_ENABLED=() RULE_DESC=() RULE_STATS_MODE=()
     if [[ ! -f "${CONF_FILE}" ]]; then
         return
     fi
     if grep -qE '^[[:space:]]*#[[:space:]]*META_RULE\|' "${CONF_FILE}" 2>/dev/null; then
-        local line lport dip dport alias _group _desc
+        local line lport dip dport alias _group _desc _mode _enabled
         while IFS= read -r line; do
             [[ "$line" =~ ^[[:space:]]*#[[:space:]]*META_RULE\| ]] || continue
             line="${line#*META_RULE|}"
-            IFS='|' read -r lport dip dport alias _group _desc <<< "$line"
+            IFS='|' read -r lport dip dport alias _group _desc _mode _enabled <<< "$line"
             dip=$(normalize_host "$dip" || true)
             if validate_port "$lport" && [[ -n "$dip" ]] && validate_port "$dport"; then
                 alias=$(clean_label "$alias")
                 RULES+=("${lport}|${dip}|${dport}|${alias}")
+                RULE_ENABLED["$lport"]="${_enabled:-1}"
+                RULE_DESC["$lport"]="$_desc"
+                RULE_STATS_MODE["$lport"]="${_mode:-total}"
             fi
         done < "${CONF_FILE}"
         return
@@ -828,11 +821,14 @@ EOF
         alias=$(clean_label "$alias")
         cat >> "${tmp_file}" <<EOF
 
-        # META_RULE|${lport}|${dip}|${dport}|${alias}|||total|1
-        # 转发: 本机:${lport} -> ${dip}:${dport}${alias:+ (${alias})}
+        # META_RULE|${lport}|${dip}|${dport}|${alias}||$(clean_label "${RULE_DESC[$lport]:-}")|${RULE_STATS_MODE[$lport]:-total}|${RULE_ENABLED[$lport]:-1}
+EOF
+        if [[ "${RULE_ENABLED[$lport]:-1}" != "0" ]]; then
+            cat >> "${tmp_file}" <<EOF
         tcp dport ${lport} counter dnat to ${dip}:${dport}
         udp dport ${lport} counter dnat to ${dip}:${dport}
 EOF
+        fi
     done
 
     cat >> "${tmp_file}" <<EOF
@@ -845,6 +841,7 @@ EOF
 
     for rule in "${RULES[@]}"; do
         IFS='|' read -r lport dip dport alias <<< "$rule"
+        [[ "${RULE_ENABLED[$lport]:-1}" == "0" ]] && continue
         cat >> "${tmp_file}" <<EOF
 
         # 回源: 发往 ${dip}:${dport} 的已 DNAT 流量, SNAT 为本机 IP
@@ -856,13 +853,14 @@ EOF
     cat >> "${tmp_file}" <<EOF
     }
 
-    # --- FORWARD (Web 流量统计) ---
+    # --- FORWARD (流量统计) ---
     chain forward {
         type filter hook forward priority filter; policy accept;
 EOF
 
     for rule in "${RULES[@]}"; do
         IFS='|' read -r lport dip dport alias <<< "$rule"
+        [[ "${RULE_ENABLED[$lport]:-1}" == "0" ]] && continue
         cat >> "${tmp_file}" <<EOF
 
         ct original protocol tcp ct original proto-dst ${lport} ip daddr ${dip} tcp dport ${dport} ct status dnat counter comment "META_COUNTER_UPLOAD|${lport}|${dip}|${dport}"
@@ -906,19 +904,29 @@ EOF
 
 # ============== 重新加载规则 ==============
 snapshot_traffic() {
-    if command -v python3 &>/dev/null && [[ -f "${WEB_PANEL_FILE}" ]] && grep -q -- '--snapshot-traffic' "${WEB_PANEL_FILE}" 2>/dev/null; then
-        python3 "${WEB_PANEL_FILE}" --snapshot-traffic >/dev/null 2>&1 || true
+    if command -v python3 &>/dev/null && [[ -f "${WEB_PANEL_FILE}" ]] && "$NFT_BIN" list table ip "${TABLE_NAME}" >/dev/null 2>&1; then
+        python3 "${WEB_PANEL_FILE}" --snapshot-traffic >/dev/null 2>&1 || {
+            err "流量快照失败，为避免丢失计数，未重载转发规则。"
+            return 1
+        }
     fi
 }
 
 reload_rules() {
-    snapshot_traffic
-    "$NFT_BIN" flush table ip "${TABLE_NAME}" 2>/dev/null || true
-    "$NFT_BIN" delete table ip "${TABLE_NAME}" 2>/dev/null || true
-    if ! "$NFT_BIN" -f "${CONF_FILE}"; then
-        err "加载配置文件失败，请检查 ${CONF_FILE}"
+    snapshot_traffic || return 1
+    local batch_file="${CONF_FILE}.reload.$$"
+    # nft -f 在同一事务中删除旧表并加载新表；失败时旧表继续生效。
+    if "$NFT_BIN" list table ip "${TABLE_NAME}" >/dev/null 2>&1; then
+        printf 'delete table ip %s\ninclude "%s"\n' "${TABLE_NAME}" "${CONF_FILE}" > "${batch_file}" || return 1
+    else
+        printf 'include "%s"\n' "${CONF_FILE}" > "${batch_file}" || return 1
+    fi
+    if ! "$NFT_BIN" -f "${batch_file}"; then
+        rm -f "${batch_file}"
+        err "加载配置文件失败，原转发表保持不变: ${CONF_FILE}"
         return 1
     fi
+    rm -f "${batch_file}"
     return 0
 }
 
@@ -1831,10 +1839,41 @@ do_nexttrace_menu() {
     done
 }
 
+# 旧登录凭据和子用户账号资料不再使用；保留转发、目标、流量与归属映射。
+remove_legacy_accounts() {
+    local file
+    for file in "${WEB_AUTH_FILE}" "${WEB_USERS_FILE}"; do
+        if [[ -e "$file" ]] && ! rm -f -- "$file"; then
+            warn "无法删除旧账号文件: $file"
+            return 1
+        fi
+    done
+}
+
+# 升级时仅撤销本项目创建的 Web 服务和独立入站防火墙。
+# 不触碰其他 nftables 表，也不操作用户的 UFW/iptables 规则。
+remove_managed_web_and_firewall() {
+    if [[ -f "${WEB_SERVICE_FILE}" ]] && grep -qF "${WEB_PANEL_FILE}" "${WEB_SERVICE_FILE}"; then
+        if command -v systemctl &>/dev/null; then
+            systemctl disable --now "${WEB_SERVICE_NAME}" >/dev/null 2>&1 || true
+        fi
+        rm -f "${WEB_SERVICE_FILE}"
+        command -v systemctl &>/dev/null && systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    if [[ -f "${FIREWALL_CONF}" ]] && grep -qF '# NFT_MANAGER_FIREWALL|1' "${FIREWALL_CONF}"; then
+        if nft_available; then
+            "$NFT_BIN" delete table inet "${FIREWALL_TABLE}" 2>/dev/null || true
+        fi
+        rm -f "${FIREWALL_CONF}" "${FIREWALL_PORTS_FILE}" "${FIREWALL_SSH_PORT_FILE}"
+    fi
+}
+
 install_manager_runtime() {
     install_manager_files || return 1
     persist_update_url
-    install_web_service || return 1
+    remove_managed_web_and_firewall
+    remove_legacy_accounts || return 1
+    install_web_panel_file || warn "流量统计后端未安装，累计计数不可用。"
     install_nexttrace || true
     install_keepalive_service
 }
@@ -1855,60 +1894,21 @@ restart_runtime_services() {
             warn "保活服务重启失败: ${KEEPALIVE_SERVICE_NAME}"
         fi
     fi
-    if [[ -x "${WEB_PANEL_FILE}" && -f "${WEB_SERVICE_FILE}" ]]; then
-        if ! systemctl enable "${WEB_SERVICE_NAME}" >/dev/null 2>&1; then
-            restart_ok=false
-            warn "Web 面板服务启用失败: ${WEB_SERVICE_NAME}"
-        fi
-        if ! systemctl restart "${WEB_SERVICE_NAME}" >/dev/null 2>&1; then
-            restart_ok=false
-            warn "Web 面板服务重启失败: ${WEB_SERVICE_NAME}"
-        fi
-    fi
     [[ "$restart_ok" == "true" ]]
 }
 
 sync_updated_runtime() {
-    local needs_web=false migration_ok=true sync_ok=true
-    if ! web_panel_installed || web_panel_needs_sync; then
-        needs_web=true
-    fi
-
+    local sync_ok=true
     if command -v systemctl &>/dev/null; then
-        systemctl stop "${WEB_SERVICE_NAME}" >/dev/null 2>&1 || true
         systemctl stop "${KEEPALIVE_SERVICE_NAME}" >/dev/null 2>&1 || true
     fi
-
-    if [[ "$needs_web" == "true" ]]; then
-        info "检测到 Web 面板缺失或版本不一致，正在同步 v${WEB_PANEL_VERSION}..."
-        if ! install_web_service force defer; then
-            sync_ok=false
-            warn "Web 面板同步失败，已保留当前文件并将在最后恢复已有服务。"
-        fi
-    else
-        info "Web 面板版本 v${WEB_PANEL_VERSION} 已匹配，跳过文件部署。"
-    fi
-
-    if [[ "$sync_ok" == "true" ]]; then
-        install_nexttrace || warn "NextTrace 未能完成安装，路由追踪功能暂不可用。"
-    fi
-    if ! install_keepalive_service defer; then
-        sync_ok=false
-        warn "保活服务同步失败，已在最后尝试恢复已有服务。"
-    fi
-
-    if [[ "$sync_ok" == "true" ]] && command -v python3 &>/dev/null && [[ -x "${WEB_PANEL_FILE}" ]]; then
-        if ! python3 "${WEB_PANEL_FILE}" --migrate-only; then
-            migration_ok=false
-            warn "配置迁移未完成，已保留原配置；服务仍会恢复运行。"
-        fi
-    fi
-
-    if ! restart_runtime_services; then
-        sync_ok=false
-    fi
-
-    [[ "$sync_ok" == "true" && "$migration_ok" == "true" ]]
+    remove_managed_web_and_firewall
+    remove_legacy_accounts || return 1
+    install_web_panel_file || warn "流量统计后端更新失败，将继续使用已有版本。"
+    install_nexttrace || warn "NextTrace 未能完成安装。"
+    install_keepalive_service defer || sync_ok=false
+    restart_runtime_services || sync_ok=false
+    [[ "$sync_ok" == "true" ]]
 }
 
 do_local_redeploy() {
@@ -1922,14 +1922,6 @@ do_local_redeploy() {
         err "当前 nft.sh 语法校验失败，已取消重部署。"
         return 1
     fi
-    if [[ ! -f "$source_web" ]]; then
-        err "缺少 ${source_web}。请将 nft.sh 与 web_panel.py 放在同一目录后重试。"
-        return 1
-    fi
-    if ! command -v python3 &>/dev/null || ! python3 -m py_compile "$source_web" >/dev/null 2>&1; then
-        err "本地 web_panel.py 校验失败，已取消重部署。"
-        return 1
-    fi
 
     if grep -q -- '--snapshot-traffic' "$source_web" 2>/dev/null; then
         python3 "$source_web" --snapshot-traffic >/dev/null 2>&1 || warn "服务停止前的流量快照未完成，将继续重部署。"
@@ -1940,21 +1932,16 @@ do_local_redeploy() {
     fi
 
     install_manager_files || sync_ok=false
-    if [[ "$sync_ok" == "true" ]]; then
-        install_web_service "" defer || sync_ok=false
-    fi
+    remove_managed_web_and_firewall
+    remove_legacy_accounts || sync_ok=false
+    install_web_panel_file || warn "流量统计后端未能更新。"
     install_nexttrace offline || warn "NextTrace 暂不可用，其余服务继续部署。"
     install_keepalive_service defer || sync_ok=false
-
-    if [[ "$sync_ok" == "true" ]]; then
-        python3 "${WEB_PANEL_FILE}" --migrate-only || sync_ok=false
-    fi
     restart_runtime_services || sync_ok=false
 
     if [[ "$sync_ok" == "true" ]]; then
         cleanup_legacy_runtime || warn "新版服务已运行，但旧运行文件未能全部清理。"
         info "离线重部署完成，配置与流量统计数据均已保留。"
-        info "Web 面板地址: http://$(get_local_ip):${WEB_PORT}"
         log_action "使用本机文件离线重部署 v${SCRIPT_VERSION}"
         return 0
     else
@@ -2047,24 +2034,14 @@ do_post_update() {
 }
 
 bootstrap_legacy_web_panel() {
-    if ! manager_installed || web_panel_installed; then
-        return 0
-    fi
-
-    info "检测到旧版 SSH 管理器，正在补装 Web 面板，不会清空现有转发配置。"
-    if install_web_service force; then
-        install_nexttrace || warn "NextTrace 未能完成安装，路由追踪功能暂不可用。"
-        info "Web 面板补装完成。旧规则将在 Web 服务启动时校验并迁移。"
-    else
-        warn "Web 面板补装失败；现有 SSH 转发未被改动。请检查网络后重新执行 nftm。"
-    fi
+    : # 保留旧入口兼容，但不再启动 Web 服务。
 }
 
 do_uninstall_manager() {
     echo ""
     warn "即将完整卸载 nftables 端口转发管理器。"
-    warn "将删除全局命令、安装目录、systemd 保活服务、转发配置、目标主机库、更新源、日志、脚本写入的 sysctl 配置以及本脚本安装的 NextTrace。"
-    warn "不会卸载系统 nftables 软件包。"
+    warn "仅删除管理器程序与服务；保留全部转发规则、主机列表、归属映射和流量数据。"
+    warn "服务停用后重启可能不再自动恢复转发，请自行配置 nftables 持久化。"
     read -rp "确认完整卸载？[y/N]: " confirm
     if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
         info "已取消。"
@@ -2099,37 +2076,21 @@ do_uninstall_manager() {
     if [[ -n "$managed_nexttrace" && -x "$managed_nexttrace" ]]; then
         rm -f "$managed_nexttrace" 2>/dev/null || true
     fi
-    web_firewall_close
-
-    if nft_available; then
-        if "$NFT_BIN" flush ruleset 2>/dev/null; then
-            info "已清空当前全部 nftables 运行规则。"
-        else
-            warn "无法清空当前 nftables 运行规则，请手动执行: nft flush ruleset"
-        fi
+    # 不删除正在运行的转发表，不删除规则、主机、归属或流量文件。
+    # 旧 Web 的拒绝策略属于本项目，卸载时也应撤销。
+    if [[ -f "${FIREWALL_CONF}" ]] && grep -qF '# NFT_MANAGER_FIREWALL|1' "${FIREWALL_CONF}"; then
+        nft_available && "$NFT_BIN" delete table inet "${FIREWALL_TABLE}" 2>/dev/null || true
+        rm -f "${FIREWALL_CONF}" "${FIREWALL_PORTS_FILE}" "${FIREWALL_SSH_PORT_FILE}" 2>/dev/null || true
     fi
-
-    rm -f "${CONF_FILE}" 2>/dev/null || true
-    rm -f "${TARGETS_FILE}" 2>/dev/null || true
-    rm -f "${FIREWALL_CONF}" "${FIREWALL_PORTS_FILE}" "${FIREWALL_SSH_PORT_FILE}" 2>/dev/null || true
-    rm -f "${UPDATE_URL_FILE}" 2>/dev/null || true
-    rm -f "${WEB_AUTH_FILE}" 2>/dev/null || true
-    rm -f "${CONF_DIR}/web-stats.json" "${CONF_DIR}/web-history.json" "${CONF_DIR}/web-bandwidth.db" "${CONF_DIR}/web-bandwidth.db-wal" "${CONF_DIR}/web-bandwidth.db-shm" "${CONF_DIR}/web-settings.json" "${CONF_DIR}/rule-policies.json" "${WEB_UPDATE_STATUS_FILE}" "${CONF_DIR}/.web-stats.lock" 2>/dev/null || true
-    rm -f "${CONF_DIR}"/*.conf.bak.* 2>/dev/null || true
-    rm -rf "${CONF_DIR}/backups" 2>/dev/null || true
-    rmdir "${CONF_DIR}" 2>/dev/null || true
+    remove_legacy_accounts || warn "旧账号文件未能完全删除。"
 
     rm -f "${SYSCTL_CONF}" 2>/dev/null || true
     rm -f "${LOGROTATE_CONF}" 2>/dev/null || true
     rm -f "${LOG_FILE}" 2>/dev/null || true
     rm -rf /root/nft-manager-uninstall-backup-* 2>/dev/null || true
 
-    if [[ -f "${MAIN_CONF}" ]] && grep -qF 'include "/etc/nftables.d/*.conf"' "${MAIN_CONF}" 2>/dev/null; then
-        rm -f "${MAIN_CONF}" 2>/dev/null || true
-    fi
-    rm -f "${MAIN_CONF}.bak."* 2>/dev/null || true
-
-    info "nftables 端口转发管理器已完整卸载。"
+    # /etc/nftables.conf 属于用户，不删除或改写。
+    info "管理程序已卸载；转发、主机、归属和流量文件及当前运行规则已保留。"
     exit 0
 }
 
@@ -2142,9 +2103,7 @@ do_keepalive() {
     init_conf || exit 1
     enable_ip_forward
     reload_rules || exit 1
-    # 旧版菜单更新会重启本服务；在旧规则已成功恢复后补装 Web，避免并发重载规则。
-    bootstrap_legacy_web_panel
-    manager_firewall_ensure || warn "独立防火墙初始化失败，请检查 nftables 状态。"
+    # 不再安装 Web 面板或接管主机入站端口。
     log_action "保活服务已确认规则加载"
 }
 
@@ -2249,16 +2208,12 @@ do_diagnose() {
     # 6. 配置持久化
     echo ""
     echo "--- 配置持久化 ---"
-    if [[ -f "${MAIN_CONF}" ]]; then
-        if grep -qF 'include "/etc/nftables.d/*.conf"' "${MAIN_CONF}" 2>/dev/null; then
-            info "主配置 ${MAIN_CONF}: 已包含 include 指令"
-        else
-            warn "主配置 ${MAIN_CONF}: 缺少 include 指令（重启后规则可能丢失）"
-            echo "  → 修复: 选择菜单【安装 nftables】会自动添加"
-        fi
+    if [[ -f "${MAIN_CONF}" ]] && { grep -qF 'include "/etc/nftables.d/*.conf"' "${MAIN_CONF}" || grep -qF "include \"${CONF_FILE}\"" "${MAIN_CONF}"; }; then
+        info "nftables 主配置包含转发规则；保活服务也可在启动时恢复规则。"
+    elif [[ -f "${KEEPALIVE_SERVICE_FILE}" ]]; then
+        info "转发由 ${KEEPALIVE_SERVICE_NAME} 在启动时恢复；未修改用户主配置。"
     else
-        warn "主配置 ${MAIN_CONF}: 不存在（重启后规则可能丢失）"
-        echo "  → 修复: 选择菜单【安装 nftables】会自动创建"
+        warn "未发现转发规则自动加载配置；请自行配置保活服务或 include ${CONF_FILE}。"
     fi
 
     if [[ -f "${CONF_FILE}" ]]; then
@@ -2298,23 +2253,14 @@ do_install() {
         "$NFT_BIN" --version 2>/dev/null || true
         echo ""
 
-        rm -f "${MAIN_CONF}" 2>/dev/null || true
-        rm -f "${CONF_FILE}" "${TARGETS_FILE}" "${UPDATE_URL_FILE}" 2>/dev/null || true
-        rm -rf "${CONF_DIR}/backups" 2>/dev/null || true
-
-        # 清空当前运行中的规则
-        "$NFT_BIN" flush ruleset 2>/dev/null || true
-        info "已清空当前 nftables 规则集。"
-        log_action "清空已有配置并由脚本接管"
-
+        # 已安装 nftables 时只初始化项目自身文件，保留所有用户配置与规则。
         enable_ip_forward
         enable_bbr_fq
         check_firewall_status
         init_conf
 
-        # 加载主配置（flush + include），验证整条配置链路
-        if ! "$NFT_BIN" -f "${MAIN_CONF}"; then
-            err "加载 ${MAIN_CONF} 失败，请检查配置。"
+        if ! reload_rules; then
+            err "加载本项目转发表失败，请检查 ${CONF_FILE}。"
             return
         fi
 
@@ -2328,7 +2274,7 @@ do_install() {
 
         install_manager_runtime || return
         cleanup_legacy_runtime || warn "安装已完成，但旧启动文件未能全部清理。"
-        info "初始化完成，所有配置已由本脚本接管。"
+        info "初始化完成；未修改用户的入站防火墙配置。"
         return
     fi
 
@@ -2379,7 +2325,7 @@ do_install() {
 
     install_manager_runtime || return
     cleanup_legacy_runtime || warn "安装已完成，但旧启动文件未能全部清理。"
-    info "安装与初始化完成。"
+    info "安装与初始化完成；请自行管理端口放行与 nftables 开机持久化。"
 }
 
 # ====================================================
@@ -2604,13 +2550,42 @@ do_targets_menu() {
     done
 }
 
+# 旧 Web 子用户的端口归属只用于展示，不再提供用户管理或配额服务。
+load_rule_owners() {
+    declare -gA RULE_OWNERS=()
+    [[ -f "${OWNERS_FILE}" ]] || return 0
+    if ! command -v python3 >/dev/null 2>&1; then
+        warn "缺少 python3，无法显示旧子用户的规则归属。"
+        return 0
+    fi
+    local port owner
+    while IFS=$'\t' read -r port owner; do
+        [[ "$port" =~ ^[0-9]+$ ]] && RULE_OWNERS["$port"]="$owner"
+    done < <(python3 - "${OWNERS_FILE}" <<'PY'
+import json
+import sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as source:
+        owners = json.load(source).get("rules", {})
+    if not isinstance(owners, dict):
+        raise ValueError("invalid rule owners")
+    for port, owner in owners.items():
+        if str(port).isdigit() and isinstance(owner, str) and owner and not any(c in owner for c in "\t\r\n"):
+            print(f"{port}\t{owner}")
+except (OSError, ValueError, TypeError) as exc:
+    print(f"无法读取规则归属: {exc}", file=sys.stderr)
+PY
+    )
+}
+
 # ====================================================
-# 功能 3：查看现有端口转发
+# 功能 3：查看现有端口转发（含旧子用户规则）
 # ====================================================
 do_list() {
     echo ""
     init_conf || return
     load_rules
+    load_rule_owners
 
     if [[ ${#RULES[@]} -eq 0 ]]; then
         info "当前没有端口转发规则。"
@@ -2618,7 +2593,7 @@ do_list() {
     fi
 
     local -a group_ips=()
-    local rule lport dip dport alias ip exists
+    local rule lport dip dport alias ip exists owner status
     for rule in "${RULES[@]}"; do
         IFS='|' read -r lport dip dport alias <<< "$rule"
         exists=false
@@ -2631,15 +2606,18 @@ do_list() {
     for ip in "${group_ips[@]}"; do
         echo ""
         printf "\033[1m目标: %s\033[0m\n" "$(target_display "$ip")"
-        printf "\033[1m%-6s %-10s %-10s %-10s %-24s\033[0m\n" "序号" "协议" "入口端口" "出口端口" "转发别名"
-        echo "────────────────────────────────────────────────────────────"
+        printf "\033[1m%-6s %-10s %-10s %-10s %-24s %-12s %-6s\033[0m\n" "序号" "协议" "入口端口" "出口端口" "转发别名" "归属用户" "状态"
+        echo "─────────────────────────────────────────────────────────────────────────────────"
         local idx=1
         for rule in "${RULES[@]}"; do
             IFS='|' read -r lport dip dport alias <<< "$rule"
             [[ "$dip" == "$ip" ]] || continue
             [[ -n "$alias" ]] || alias="-"
-            printf "%-6s %-10s %-10s %-10s %-24s\n" \
-                "$idx" "tcp+udp" "$lport" "$dport" "$alias"
+            owner="${RULE_OWNERS[$lport]:-admin}"
+            status="启用"
+            [[ "${RULE_ENABLED[$lport]:-1}" == "0" ]] && status="停用"
+            printf "%-6s %-10s %-10s %-10s %-24s %-12s %-6s\n" \
+                "$idx" "tcp+udp" "$lport" "$dport" "$alias" "$owner" "$status"
             ((idx++))
         done
     done
@@ -2727,13 +2705,6 @@ do_add() {
     if [[ -n "$rule_alias" ]]; then
         echo "  转发别名: ${rule_alias}"
     fi
-    local open_firewall
-    read -rp "同时开放本机入口端口 ${lport}？[Y/n]: " open_firewall
-    if [[ "$open_firewall" =~ ^[Nn]$ ]]; then
-        open_firewall=false
-    else
-        open_firewall=true
-    fi
     read -rp "确认添加？[Y/n]: " confirm
     if [[ "$confirm" =~ ^[Nn]$ ]]; then
         info "已取消。"
@@ -2750,13 +2721,6 @@ do_add() {
     fi
 
     if reload_rules; then
-        if [[ "$open_firewall" == "true" ]] && ! manager_firewall_add_forward "$lport"; then
-            err "防火墙端口开放失败，已回滚本次新增。"
-            RULES=("${old_rules[@]}")
-            write_conf_file >/dev/null 2>&1 || true
-            reload_rules >/dev/null 2>&1 || true
-            return
-        fi
         info "转发规则添加成功: ${lport} → ${dip}:${dport}"
         log_action "新增转发: ${lport} -> ${dip}:${dport}${rule_alias:+ (${rule_alias})}"
         info "若转发不通，请使用菜单中的【诊断/自检】排查。"
@@ -2765,7 +2729,6 @@ do_add() {
         warn "已回滚本次新增，保留原有规则。"
         RULES=("${old_rules[@]}")
         write_conf_file >/dev/null 2>&1 || true
-        reload_rules >/dev/null 2>&1 || true
     fi
 }
 
@@ -2866,13 +2829,6 @@ do_delete() {
     if [[ -n "$alias" ]]; then
         echo "  转发别名: ${alias}"
     fi
-    local close_firewall
-    read -rp "删除后同时关闭本机入口端口 ${lport}？[Y/n]: " close_firewall
-    if [[ "$close_firewall" =~ ^[Nn]$ ]]; then
-        close_firewall=false
-    else
-        close_firewall=true
-    fi
     read -rp "确认删除？[Y/n]: " confirm
     if [[ "$confirm" =~ ^[Nn]$ ]]; then
         info "已取消。"
@@ -2889,17 +2845,12 @@ do_delete() {
     fi
 
     if reload_rules; then
-        if [[ "$close_firewall" == "true" ]] && ! manager_firewall_remove_forward "$lport"; then
-            err "防火墙端口关闭失败，已回滚本次删除。"
-            RULES=("${old_rules[@]}")
-            write_conf_file >/dev/null 2>&1 || true
-            reload_rules >/dev/null 2>&1 || true
-            return
-        fi
         info "转发规则已删除: ${lport} → ${dip}:${dport}"
         log_action "删除转发: ${lport} -> ${dip}:${dport}"
     else
-        err "规则加载失败，请检查配置。"
+        RULES=("${old_rules[@]}")
+        write_conf_file >/dev/null 2>&1 || true
+        err "加载失败，已尝试恢复原配置。"
     fi
 }
 
@@ -2934,18 +2885,41 @@ do_clear_all() {
     fi
 
     if reload_rules; then
-        local rule lport dip dport alias
-        for rule in "${old_rules[@]}"; do
-            IFS='|' read -r lport dip dport alias <<< "$rule"
-            if ! manager_firewall_remove_forward "$lport"; then
-                warn "端口 ${lport} 的防火墙放行未能自动关闭，请到【防火墙端口管理】处理。"
-            fi
-        done
         info "所有转发规则已清空。"
         log_action "清空所有转发规则"
     else
-        err "规则加载失败，请检查配置。"
+        RULES=("${old_rules[@]}")
+        write_conf_file >/dev/null 2>&1 || true
+        err "加载失败，已尝试恢复原配置。"
     fi
+}
+
+# 在无 Web 策略服务时仍可从 SSH 菜单手动启停已有规则。
+do_toggle_rule() {
+    load_rules
+    if [[ ${#RULES[@]} -eq 0 ]]; then
+        info "当前没有转发规则。"
+        return
+    fi
+    local port rule found=false old_state
+    read -rp "请输入要切换状态的入口端口: " port
+    validate_port "$port" || { err "端口无效。"; return; }
+    for rule in "${RULES[@]}"; do
+        if [[ "${rule%%|*}" == "$port" ]]; then
+            found=true
+            break
+        fi
+    done
+    [[ "$found" == true ]] || { err "未找到该入口端口。"; return; }
+    old_state="${RULE_ENABLED[$port]:-1}"
+    if [[ "$old_state" == 0 ]]; then RULE_ENABLED["$port"]=1; else RULE_ENABLED["$port"]=0; fi
+    if ! write_conf_file || ! reload_rules; then
+        RULE_ENABLED["$port"]="$old_state"
+        write_conf_file >/dev/null 2>&1 || true
+        err "切换失败，已尝试恢复原配置。"
+        return 1
+    fi
+    info "端口 ${port} 已$([[ "${RULE_ENABLED[$port]}" == 1 ]] && echo 启用 || echo 停用)。"
 }
 
 # ====================================================
@@ -2965,9 +2939,6 @@ main_menu() {
         echo "========================================"
         echo "   nftables 端口转发管理工具 v${SCRIPT_VERSION}"
         echo "   更新状态: ${UPDATE_STATUS_TEXT}"
-        if manager_installed; then
-            echo "   Web 面板: http://$(get_local_ip):${WEB_PORT}"
-        fi
         echo "========================================"
         echo "  1) ${install_label}"
         echo "  2) 更新脚本"
@@ -2977,7 +2948,7 @@ main_menu() {
         echo "  6) 目标主机管理"
         echo "  7) 一键清空所有转发"
         echo "  8) 诊断/自检"
-        echo "  9) 防火墙端口管理"
+        echo "  9) 启用/停用转发规则"
         echo " 10) 从 /root/nft-manager-main.zip 离线更新"
         echo " 11) NextTrace 管理"
         echo "  0) 退出"
@@ -3005,7 +2976,7 @@ main_menu() {
             6) do_targets_menu ;;
             7) do_clear_all ;;
             8) do_diagnose ;;
-            9) do_firewall_menu ;;
+            9) do_toggle_rule ;;
             10) do_offline_zip_update ;;
             11) do_nexttrace_menu ;;
             *)
@@ -3038,17 +3009,5 @@ if [[ "${1:-}" == "--nexttrace-update" ]]; then
     exit $?
 fi
 
-if [[ "${1:-}" == "--web-update-check" ]]; then
-    check_root
-    web_update_check_output
-    exit $?
-fi
-
-if [[ "${1:-}" == "--web-update-run" ]]; then
-    do_web_update "${2:-}"
-    exit $?
-fi
-
 check_root
-bootstrap_legacy_web_panel
 main_menu

@@ -59,7 +59,7 @@ MAX_BATCH_RULES = int(os.environ.get("NFT_MANAGER_MAX_BATCH", "1000"))
 MAX_CONFIG_BYTES = 5 * 1024 * 1024
 MAX_CONFIG_RULES = 10000
 SESSION_MAX_AGE = 86400
-WEB_PANEL_VERSION = "3.62"
+WEB_PANEL_VERSION = "3.64"
 MANAGER_SCRIPT = os.environ.get("NFT_MANAGER_SCRIPT", "/opt/nft-manager/nft.sh")
 FIREWALL_LOCK = threading.Lock()
 STATS_LOCK = threading.Lock()
@@ -1764,9 +1764,19 @@ def reload_rules():
         nft_counters()
     except Exception:
         pass
-    run_nft(["flush", "table", "ip", TABLE_NAME])
-    run_nft(["delete", "table", "ip", TABLE_NAME])
-    res = run_nft(["-f", CONF_FILE], timeout=15)
+    # Load deletion and replacement as one nftables transaction, so a failed
+    # replacement cannot leave the live forwarding table missing.
+    exists = run_nft(["list", "table", "ip", TABLE_NAME]).returncode == 0
+    batch = f"{CONF_FILE}.reload.{secrets.token_hex(8)}"
+    try:
+        with open(batch, "w", encoding="utf-8") as output:
+            if exists:
+                output.write(f"delete table ip {TABLE_NAME}\n")
+            output.write(f'include "{CONF_FILE}"\n')
+        res = run_nft(["-f", batch], timeout=15)
+    finally:
+        if os.path.exists(batch):
+            os.unlink(batch)
     if res.returncode != 0:
         raise RuntimeError(res.stderr.strip() or "nft 规则加载失败")
 
@@ -1919,7 +1929,7 @@ def parse_kernel_counters(out):
     current = None
     direction = None
     for line in out.splitlines():
-        marker = re.search(r"META_COUNTER_(UPLOAD|DOWNLOAD)\|(\d+)\|([0-9.]+)\|(\d+)", line)
+        marker = re.search(r"META_COUNTER_(UPLOAD|DOWNLOAD)\|(\d+)\|([a-zA-Z0-9.-]+)\|(\d+)", line)
         if marker:
             current = f"{marker.group(2)}|{marker.group(3)}|{marker.group(4)}"
             direction = "upload" if marker.group(1) == "UPLOAD" else "download"
@@ -1999,7 +2009,9 @@ def read_stats_state(current):
 
 def nft_counters():
     with STATS_LOCK, stats_file_lock():
-        current = read_kernel_counters()
+        ok, current = read_kernel_counters_with_status()
+        if not ok:
+            raise RuntimeError("无法读取 nftables 转发计数器；保留上次统计快照")
         state = read_stats_state(current)
         previous = state["lastKernel"]
         totals = state["totals"]
@@ -2839,73 +2851,11 @@ def traffic_sampler_loop():
 
 
 if __name__ == "__main__":
-    ensure_auth()
-    if "--snapshot-traffic" in sys.argv:
+    # Legacy file name retained for persisted statistics and existing imports.
+    # Never start the Web server or modify the host's inbound firewall.
+    if sys.argv[1:] == ["--snapshot-traffic"]:
         nft_counters()
-        raise SystemExit(0)
-    migration_ok = migrate_legacy_data()
-    ensure_resource_owners()
-    if "--firewall-list" in sys.argv:
-        print(firewall_ports_table(read_firewall_ports(), os.path.exists(FIREWALL_CONF)))
-        raise SystemExit(0)
-    if "--firewall-add" in sys.argv:
-        index = sys.argv.index("--firewall-add")
-        port = sys.argv[index + 1] if len(sys.argv) > index + 1 else ""
-        protocol = sys.argv[index + 2] if len(sys.argv) > index + 2 else "tcp+udp"
-        label = sys.argv[index + 3] if len(sys.argv) > index + 3 else "手动开放"
-        add_firewall_port(port, protocol, label)
-        raise SystemExit(0)
-    if "--firewall-add-forward" in sys.argv:
-        index = sys.argv.index("--firewall-add-forward")
-        ports = sys.argv[index + 1:]
-        if not ports:
-            raise ValueError("缺少转发端口")
-        add_forward_firewall_ports(ports)
-        raise SystemExit(0)
-    if "--firewall-delete" in sys.argv:
-        index = sys.argv.index("--firewall-delete")
-        port = sys.argv[index + 1] if len(sys.argv) > index + 1 else ""
-        protocol = sys.argv[index + 2] if len(sys.argv) > index + 2 else None
-        remove_firewall_port(port, protocol)
-        raise SystemExit(0)
-    if "--firewall-remove" in sys.argv:
-        index = sys.argv.index("--firewall-remove")
-        port = sys.argv[index + 1] if len(sys.argv) > index + 1 else ""
-        remove_forward_firewall_ports([port])
-        raise SystemExit(0)
-    if "--firewall-ssh-status" in sys.argv:
-        print(",".join(map(str, detected_ssh_ports())))
-        raise SystemExit(0)
-    if "--firewall-ssh-port" in sys.argv:
-        index = sys.argv.index("--firewall-ssh-port")
-        port = sys.argv[index + 1] if len(sys.argv) > index + 1 else ""
-        set_firewall_ssh_port(port)
-        raise SystemExit(0)
-    if "--firewall-ssh-auto" in sys.argv:
-        restore_automatic_ssh_port()
-        raise SystemExit(0)
-    if "--firewall-sync" in sys.argv:
-        ensure_firewall_configuration(sync_existing=True)
-        raise SystemExit(0)
-    if "--firewall-ensure" in sys.argv:
-        ensure_firewall_configuration()
-        raise SystemExit(0)
-    if "--migrate-only" in sys.argv:
-        try:
-            ensure_firewall_configuration()
-        except Exception as e:
-            print(f"nft-manager: 防火墙初始化失败：{e}")
-            raise SystemExit(1)
-        raise SystemExit(0 if migration_ok else 1)
-    try:
-        ensure_firewall_configuration()
-    except Exception as e:
-        print(f"nft-manager: 防火墙初始化失败，Web 面板继续启动：{e}")
-    try:
-        counters, _ = nft_counters()
-        enforce_rule_policies(counters=counters)
-    except Exception as e:
-        print(f"nft-manager: 流量统计初始化失败，Web 面板继续启动：{e}")
-    threading.Thread(target=traffic_sampler_loop, daemon=True).start()
-    print(f"nft-manager web listening on {HOST}:{PORT}")
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    elif sys.argv[1:] == ["--migrate-only"]:
+        raise SystemExit(0 if migrate_legacy_data() else 1)
+    else:
+        raise SystemExit("Web 面板和入站防火墙功能已移除；仅支持 --snapshot-traffic")
